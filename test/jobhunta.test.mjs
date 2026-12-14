@@ -1,0 +1,1747 @@
+import { test } from 'node:test';
+import { assessLead, industryAngle, normalizeLeadProfiles } from '../public/qualification.mjs';
+import {
+  googleQueries,
+  platformFootprintQueries,
+  businessKeys,
+  websiteIdentity,
+  PLATFORM_DISCOVERY_GROUPS,
+  SOCIAL_DIRECTORY_PACKS,
+  LAUNCH_DOMAIN_MODES,
+  REDDIT_SUBREDDIT_PACKS,
+  classifyRentedOrIntermediaryUrl
+} from '../public/discovery.mjs';
+import assert from 'node:assert/strict';
+import { readBusinessCsv, writeBusinessCsv } from '../public/csv.mjs';
+import {
+  detectPlatform,
+  analyzePageAudit,
+  generateClientOutreach,
+  generateLeadSolutionPack,
+  buildSolutionPackHtml,
+  PERSONA_CATALOG,
+  getActivePersonaModules
+} from '../public/audit.mjs';
+import {
+  extractSignatureDetails,
+  computeIntentSignals,
+  scoreLead,
+  SALES_SEQUENCES_CATALOG,
+  generateColdCallPlaybook,
+  STARTER_LEADGEN_TIPS
+} from '../public/intelligence.mjs';
+import {
+  PLATFORM_REGISTRY,
+  expandIndustryConcepts,
+  selectPrioritizedPlatformsForIndustry,
+  expandLocationContext,
+  generateDiscoveryQueries,
+  translateQueryForProvider,
+  QueryYieldLearner,
+  inspectHtmlForPlatforms,
+  classifyPageTypes,
+  extractStructuredBusinessData,
+  computeExplainableRelevanceScore,
+  normalizeBusinessDedupeKey,
+  mergeBusinessRecords
+} from '../public/platform-engine.mjs';
+import {
+  extractMessageBody,
+  outreachMessageKind,
+  extractEmailsFromHtml,
+  extractSocialsFromHtml,
+  extractWebsiteInsights,
+  detectPlatformAndTech,
+  buildLeadIntelligence,
+  buildRawMimeMessage,
+  parseBingMapsHtml,
+  parseBingWebSearchHtml,
+  parseBingRssXml,
+  parseDuckDuckGoHtml,
+  parseCrtShCertificates,
+  classifyRedditPostIntent,
+  decodeCloudflareEmail,
+  rankDiscoveredEmails,
+  getMaxSearchPagesForTier,
+  getSearchOffsets,
+  resolveSearchLocations,
+  hashPassword,
+  verifyPassword,
+  USER_TIERS,
+  SUPER_ADMIN_EMAIL,
+  isAdminUser,
+  getEffectiveTierCatalog,
+  computeAdminOverview,
+  upsertB2bCompanyRecord,
+  b2bRecordKey,
+  SCRAPE_CHUNK_BUDGET_MS,
+  createScrapeContinuationToken,
+  verifyScrapeContinuationToken,
+  buildScrapeStagePlan,
+  streamSearch,
+  CRON_SAFE_BUDGET_MS,
+  PAUSED_BATCH_SENTINEL_ISO,
+  JOBS_PER_CRON_INVOCATION,
+  normalizeResearchConfig,
+  normalizeResearchBatches,
+  previewFolderResearch,
+  computeFolderBatchRollups,
+  computeResearchCapacityForecast,
+  classifyResearchAttention,
+  isJobPausedByBatches,
+  runResearchJob,
+  attachResearchReceipts,
+  validateResearchDraft,
+  isPrivateAddress,
+  assertSafePublicUrl,
+  safeFetchPublicPage,
+  inspectBusinessWebsite,
+  getUserQuotaStatus,
+  getAdvancedSearchUsage,
+  tryReserveOmnichannelQuota,
+  industries
+} from '../server.mjs';
+
+test('research receipts restore confirmed sends and leave unrelated drafts ready', () => {
+  const created = '2026-11-30T06:00:00Z';
+  const time = Date.parse('2026-11-30T08:00:00Z');
+  const contact = { email: 'hello@business.example' };
+  const jobs = [
+    { fingerprint: 'exact', stage: 'ready', created_at: created, dossier: { contact } },
+    { fingerprint: 'unsent', stage: 'ready', created_at: created, dossier: { contact } },
+    { fingerprint: 'legacy', stage: 'sent', created_at: created, business: { id: 'saved-lead' }, dossier: { contact } }
+  ];
+  const registration = { time, recipient: contact.email, mailbox: 'sender@example.com', subject: 'Actual sent subject' };
+  const [exact, unsent, legacy] = attachResearchReceipts(jobs, {
+    'exact-thread': { ...registration, messageId: 'gmail-1', researchFingerprint: 'exact' },
+    'legacy-thread': { ...registration, messageId: 'gmail-2', leadId: 'saved-lead' },
+    'other-thread': { ...registration, messageId: 'gmail-3', leadId: 'other-lead' }
+  });
+  assert.equal(exact.stage, 'sent');
+  assert.equal(exact.receipt.subject, 'Actual sent subject');
+  assert.equal(unsent.stage, 'ready');
+  assert.equal(unsent.receipt, undefined);
+  assert.equal(legacy.receipt.threadId, 'legacy-thread');
+});
+
+test('outreach separates client replies, delivery failures and automatic messages', () => {
+  const registration = { recipient: 'client@example.com' };
+  assert.equal(outreachMessageKind({ sent: true, to: 'Client <CLIENT@example.com>' }, registration), 'sent');
+  assert.equal(outreachMessageKind({ sent: true, to: 'other@example.com' }, registration), 'unrelated');
+  assert.equal(outreachMessageKind({ from: 'Client <client@example.com>' }, registration), 'reply');
+  assert.equal(outreachMessageKind({ from: 'client@example.com', autoSubmitted: 'auto-replied' }, registration), 'automatic');
+  assert.equal(outreachMessageKind({ from: 'mailer-daemon@example.com' }, registration), 'bounce');
+  assert.equal(outreachMessageKind({ from: 'different@example.com' }, registration), 'review');
+});
+
+test('lead qualification distinguishes industry fit, platform evidence and contactability', () => {
+  const [profile] = normalizeLeadProfiles([{ folder: ' Skincare ', industry: 'skincare',
+    platform: 'Shopify', requireContact: true, exclude: 'directory', templateId: 'intro' }]);
+  assert.equal(profile.folder, 'skincare');
+  assert.equal(profile.templateId, 'intro');
+  const lead = { name: 'Glow', industry: 'Skincare store', platform: 'Shopify',
+    platformConfidence: 'Confirmed', email: 'hello@glow.example' };
+  assert.equal(assessLead(lead, profile).fit, 'Matches target');
+  assert.equal(assessLead({ ...lead, platformConfidence: 'Likely' }, profile).fit, 'Needs research');
+  assert.equal(assessLead({ ...lead, suppressed: ['HELLO@GLOW.EXAMPLE'] }, profile).fit, 'Needs research');
+  assert.equal(assessLead({ ...lead, name: 'Store directory' }, profile).fit, 'Excluded');
+  assert.equal(assessLead({ ...lead, industry: 'Dentists' }, profile).fit, 'Outside target');
+  assert.match(industryAngle(lead, profile), /repeat customers/);
+  assert.match(industryAngle({ industry: 'Dentists' }), /book appointments/);
+});
+
+test('platform discovery generates hosted and custom-domain queries and preserves separate branches', () => {
+  const queries = googleQueries('skin care', '', 'Shopify', true);
+  assert.ok(queries[0].startsWith('site:myshopify.com'));
+  assert.match(queries[1], /"add to cart"/);
+  const both = googleQueries('skin care', 'Ikeja', 'Shopify', 'both');
+  assert.deepEqual(both, [
+    '"skin care" "Ikeja" -jobs -vacancies',
+    'site:myshopify.com "skin care" "Ikeja" -jobs -vacancies',
+    '"skin care" "Ikeja" "add to cart" -jobs -vacancies'
+  ]);
+  const first = { id: 'one', name: 'Clinic', city: 'Ikeja', address: '12 Allen Ave', website: 'https://clinic.example' };
+  const second = { ...first, id: 'two', address: '18 Allen Ave' };
+  assert.equal(businessKeys(first, false).some(key => businessKeys(second, false).includes(key)), false);
+  assert.ok(businessKeys(first, true).some(key => businessKeys(second, true).includes(key)));
+
+  const hosted = detectPlatformAndTech('', 'https://newsletter.beehiiv.com');
+  assert.equal(hosted.platform, 'Beehiiv');
+  assert.equal(hosted.platformConfidence, 'Confirmed');
+  const marketing = detectPlatformAndTech('<script src="https://js.hs-scripts.com/123.js"></script>');
+  assert.equal(marketing.platformConfidence, 'Unknown');
+  assert.ok(marketing.techStack.includes('HubSpot Marketing'));
+  assert.equal(detectPlatformAndTech('', 'https://writer.substack.com').platform, 'Substack');
+  assert.equal(detectPlatformAndTech('', 'https://creator.ck.page').platform, 'Kit');
+  assert.equal(detectPlatformAndTech('', 'https://mailchi.mp/example/newsletter').platform, 'Mailchimp');
+  assert.ok(googleQueries('fitness', '', 'Kit', true).some(query => query.startsWith('site:ck.page')));
+  const shop = detectPlatformAndTech('<script src="https://cdn.shopify.com/store.js"></script><form action="https://brand.list-manage.com/subscribe"></form>');
+  assert.equal(shop.platform, 'Shopify');
+  assert.ok(shop.techStack.includes('Mailchimp'));
+  assert.ok(detectPlatformAndTech('<script src="https://f.convertkit.com/example.js"></script>').techStack.includes('Kit'));
+});
+
+test('CSV import supports standard Jobhunta columns and round-trips via writeBusinessCsv', () => {
+  const sampleLeads = [
+    {
+      name: 'Lagoon Dental Care',
+      email: 'hello@lagoondental.ng',
+      phone: '+234 800 123 4567',
+      website: 'https://lagoondental.ng/',
+      about: 'Family dental clinic, open Saturdays',
+      industry: 'Dentists',
+      address: '12 Allen Ave, Ikeja',
+      city: 'Ikeja',
+      classification: 'interested',
+      due: '2026-11-20',
+      source: 'https://www.openstreetmap.org/node/123',
+      openHours: 'Open until 5 pm',
+      rating: '4.5',
+      facebook: 'https://www.facebook.com/lagoondental',
+      instagram: 'https://www.instagram.com/lagoondental',
+      twitter: 'https://x.com/lagoondental'
+    }
+  ];
+
+  const csvText = writeBusinessCsv(sampleLeads);
+  const { businesses, errors } = readBusinessCsv(csvText);
+  assert.equal(errors.length, 0);
+  assert.equal(businesses.length, 1);
+  assert.equal(businesses[0].name, 'Lagoon Dental Care');
+  assert.equal(businesses[0].email, 'hello@lagoondental.ng');
+  assert.equal(businesses[0].about, 'Family dental clinic, open Saturdays');
+  assert.equal(businesses[0].classification, 'interested');
+  assert.equal(businesses[0].due, '2026-11-20');
+  assert.equal(businesses[0].facebook, 'https://www.facebook.com/lagoondental');
+  assert.equal(businesses[0].instagram, 'https://www.instagram.com/lagoondental');
+  assert.equal(businesses[0].twitter, 'https://x.com/lagoondental');
+});
+
+test('CSV import supports Bing Maps Scraper (mapleedsscapper) format and cleans placeholders', () => {
+  const bingCsv = [
+    'ID,Name,Address,Category,Website,Phone,Emails,Bing Maps URL',
+    '1,"Sunrise Bakery","45 Marina Rd",Bakeries,sunrisebakery.com,+23480999,"info@sunrisebakery.com,sales@sunrisebakery.com",https://www.bing.com/maps?osid=1',
+    '2,"Apex Motors","10 Broad St",Car repair,apexmotors.ng,+23480111,"***PRO***",https://www.bing.com/maps?osid=2',
+    '3,"Upgrade to Pro plan for unlimited scraping!",,,,,,'
+  ].join('\r\n');
+
+  const { businesses, errors } = readBusinessCsv(bingCsv);
+  assert.equal(errors.length, 0);
+  assert.equal(businesses.length, 2);
+  assert.equal(businesses[0].name, 'Sunrise Bakery');
+  assert.equal(businesses[0].industry, 'Bakeries');
+  assert.equal(businesses[0].email, 'info@sunrisebakery.com');
+  assert.equal(businesses[0].website, 'https://sunrisebakery.com/');
+  assert.equal(businesses[1].name, 'Apex Motors');
+  assert.equal(businesses[1].email, '');
+});
+
+test('parseBingMapsHtml extracts data-entity JSON, openHours, rating, and Bing Maps URL like mapleedsscapper', () => {
+  const entityPayload = JSON.stringify({
+    entity: {
+      id: 'ypid:YN7EB4C1F617D5A121',
+      title: 'Luxe Dental Clinic',
+      address: 'Oba Aladejobi St, Ikeja',
+      primaryCategoryName: 'Dentist',
+      phone: '0904 437 4007',
+      website: 'https://www.luxedental.com.ng/',
+      openHoursText: 'Open until 5 pm',
+      infoboxHtml: '<div class="bm_ib_ratings"><span class="csrc"><span class="sw_st"></span><span class="sw_st"></span><span class="sw_st"></span><span class="sw_st"></span><span class="sw_sth"></span></span> (24)</div>'
+    },
+    routablePoint: { latitude: 6.5855, longitude: 3.3494 }
+  }).replace(/"/g, '&quot;');
+
+  const html = `<li><a class="listings-item" data-entity="${entityPayload}"><div><span class="opHours"><span>Open · Closes 17:00</span></span></div></a></li>`;
+  const parsed = parseBingMapsHtml(html, 'Dentists', 'Ikeja');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].id, 'ypid:YN7EB4C1F617D5A121');
+  assert.equal(parsed[0].name, 'Luxe Dental Clinic');
+  assert.equal(parsed[0].phone, '0904 437 4007');
+  assert.equal(parsed[0].website, 'https://www.luxedental.com.ng/');
+  assert.equal(parsed[0].rating, '4.5');
+  assert.equal(parsed[0].openHours, 'Open · Closes 17:00');
+  assert.match(parsed[0].source, /^https:\/\/www\.bing\.com\/maps\?cp=6\.5855%7E3\.3494/);
+});
+
+test('extractMessageBody parses HTML-only Gmail messages cleanly', () => {
+  const htmlContent = '<html><head><style>body{color:red}</style></head><body><p>Hello <b>Alex</b>,</p><p>We would love to chat!<br>Call us &amp; let us know.</p></body></html>';
+  const payload = {
+    mimeType: 'text/html',
+    body: {
+      data: Buffer.from(htmlContent, 'utf8').toString('base64url')
+    }
+  };
+  const text = extractMessageBody(payload, 'snippet fallback');
+  assert.match(text, /Hello Alex,/);
+  assert.match(text, /We would love to chat!\nCall us & let us know\./);
+  assert.ok(!text.includes('<p>'));
+});
+
+test('extractEmailsFromHtml and extractSocialsFromHtml extract emails and social profiles cleanly', () => {
+  const html = `
+    <html>
+      <body>
+        <a href="mailto:Contact@BrightSmileClinic.com?subject=Hello">Email Us</a>
+        <img src="banner@2x.png" />
+        <p>Or reach out to support@brightsmileclinic.com or test@example.com.</p>
+        <a href="https://www.facebook.com/tr?id=12345&ev=PageView">Pixel</a>
+        <a href="https://www.facebook.com/brightsmileclinic">FB</a>
+        <a href="https://www.instagram.com/brightsmile_ng">IG</a>
+        <a href="https://x.com/brightsmile">X</a>
+      </body>
+    </html>
+  `;
+  const emails = extractEmailsFromHtml(html);
+  assert.deepEqual(emails, ['contact@brightsmileclinic.com', 'support@brightsmileclinic.com']);
+  const socials = extractSocialsFromHtml(html);
+  assert.equal(socials.facebook, 'https://www.facebook.com/brightsmileclinic');
+  assert.equal(socials.instagram, 'https://www.instagram.com/brightsmile_ng');
+  assert.equal(socials.twitter, 'https://x.com/brightsmile');
+});
+
+test('Expanded industry catalog has over 20 presets', () => {
+  assert.ok(Object.keys(industries).length >= 20);
+});
+
+test('extractWebsiteInsights and buildLeadIntelligence extract about info, digital signals, gaps, and pitch', () => {
+  const html = `
+    <html>
+      <head>
+        <title>Downtown Pharmacy | Prescription & Wellness in NYC</title>
+        <meta name="description" content="Downtown Pharmacy provides fast prescription delivery and compounding services in Lower Manhattan." />
+      </head>
+      <body>
+        <h1>Downtown Pharmacy NYC</h1>
+        <h2>Same-Day Prescription Delivery</h2>
+        <p>We are an independent neighborhood pharmacy serving Lower Manhattan with personalized care, vaccinations, and free local delivery.</p>
+      </body>
+    </html>
+  `;
+  const insights = extractWebsiteInsights(html, 'https://downtownpharmacy.com');
+  assert.equal(insights.siteTitle, 'Downtown Pharmacy | Prescription & Wellness in NYC');
+  assert.match(insights.aboutSummary, /independent neighborhood pharmacy/);
+  assert.equal(insights.signals.https, true);
+  assert.equal(insights.signals.hasMetaDescription, true);
+
+  const brief = buildLeadIntelligence({
+    name: 'Downtown Pharmacy',
+    industry: 'Pharmacies',
+    city: 'New York',
+    rating: '4',
+    ratingInfo: 'Yelp (38)',
+    website: 'https://downtownpharmacy.com',
+    ...insights
+  }, { senderName: 'Ayoola', senderService: 'automated patient booking & local SEO' });
+
+  assert.ok(brief.gaps.length >= 1);
+  assert.match(brief.pitchSubject, /Downtown Pharmacy/);
+  assert.match(brief.pitchBody, /Ayoola/);
+});
+
+test('detectPlatformAndTech detects Shopify stores, theme, currency, and installed apps', () => {
+  const shopifyHtml = `
+    <html>
+      <head>
+        <link href="https://cdn.shopify.com/s/files/1/0001/assets/base.css" rel="stylesheet">
+        <script>
+          Shopify.shop = "glow-skincare-ng.myshopify.com";
+          Shopify.theme = {"name":"Dawn","id":123};
+          Shopify.currency = {"active":"USD","rate":"1.0"};
+        </script>
+        <script src="https://static.klaviyo.com/onsite/js/klaviyo.js"></script>
+        <script src="https://connect.facebook.net/en_US/fbevents.js"></script>
+      </head>
+      <body></body>
+    </html>
+  `;
+  const detected = detectPlatformAndTech(shopifyHtml);
+  assert.equal(detected.platform, 'Shopify');
+  assert.equal(detected.shopifyMeta.myshopifyDomain, 'glow-skincare-ng.myshopify.com');
+  assert.equal(detected.shopifyMeta.themeName, 'Dawn');
+  assert.equal(detected.shopifyMeta.currency, 'USD');
+  assert.ok(detected.techStack.includes('Klaviyo'));
+  assert.ok(detected.techStack.includes('Meta Pixel'));
+});
+
+test('resolveSearchLocations expands a State into constituent sub-cities for bit-by-bit scraping', async () => {
+  const lagosCities = await resolveSearchLocations('Lagos State');
+  assert.ok(lagosCities.length >= 8);
+  assert.ok(lagosCities.some(c => c.startsWith('Ikeja')));
+  assert.ok(lagosCities.some(c => c.startsWith('Lekki')));
+
+  const texasCities = await resolveSearchLocations('Texas');
+  assert.ok(texasCities.length >= 6);
+  assert.ok(texasCities.some(c => c.startsWith('Houston')));
+});
+
+test('hashPassword and verifyPassword securely hash and verify user passwords', () => {
+  const hash = hashPassword('MySecretPass123!');
+  assert.ok(hash.includes(':'));
+  assert.equal(verifyPassword('MySecretPass123!', hash), true);
+  assert.equal(verifyPassword('WrongPassword', hash), false);
+});
+
+test('USER_TIERS and getUserQuotaStatus enforce Basic through Diamond limits with doubled discovery & outreach quotas', () => {
+  assert.equal(USER_TIERS.basic.dailySearchLimit, 10);
+  assert.equal(USER_TIERS.basic.dailyResultLimit, 50);
+  assert.equal(USER_TIERS.basic.dailyEmailLimit, 20);
+  assert.equal(USER_TIERS.basic.level, 1);
+
+  assert.equal(USER_TIERS.silver.dailySearchLimit, 40);
+  assert.equal(USER_TIERS.silver.dailyResultLimit, 300);
+  assert.equal(USER_TIERS.silver.dailyEmailLimit, 100);
+  assert.equal(USER_TIERS.silver.level, 2);
+
+  assert.equal(USER_TIERS.gold.dailySearchLimit, 150);
+  assert.equal(USER_TIERS.gold.dailyResultLimit, 1000);
+  assert.equal(USER_TIERS.gold.dailyEmailLimit, 400);
+  assert.equal(USER_TIERS.gold.level, 3);
+
+  assert.equal(USER_TIERS.premium.dailySearchLimit, 500);
+  assert.equal(USER_TIERS.premium.dailyResultLimit, 4000);
+  assert.equal(USER_TIERS.premium.dailyEmailLimit, 2000);
+  assert.equal(USER_TIERS.premium.level, 4);
+
+  assert.equal(USER_TIERS.diamond.dailySearchLimit, null);
+  assert.equal(USER_TIERS.diamond.dailyResultLimit, null);
+  assert.equal(USER_TIERS.diamond.dailyEmailLimit, null);
+  assert.equal(USER_TIERS.diamond.level, 5);
+
+  const diamondStatus = getUserQuotaStatus({ tier: 'diamond\r\n', searches_today: 999, emails_today: 500 });
+  assert.equal(diamondStatus.tier, 'diamond');
+  assert.equal(diamondStatus.level, 5);
+  assert.equal(diamondStatus.dailySearchLimit, null);
+  assert.equal(diamondStatus.dailyEmailLimit, null);
+
+  const philipStatus = getUserQuotaStatus({ email: 'philipibitade@gmail.com', tier: 'basic' });
+  assert.equal(philipStatus.tier, 'diamond');
+  assert.equal(philipStatus.level, 5);
+
+  const today = new Date().toISOString().slice(0, 10);
+  assert.equal(getUserQuotaStatus({ tier: 'basic', usage_date: today, results_today: 49 }).resultsToday, 49);
+  assert.equal(getUserQuotaStatus({ tier: 'basic', usage_date: '2020-01-01', results_today: 50 }).resultsToday, 0);
+});
+
+test('buildLeadIntelligence incorporates user-spotted issues into a detailed lead-generation email', () => {
+  const brief = buildLeadIntelligence(
+    { name: 'Glow Skincare', industry: 'Cosmetics & Skincare', city: 'Lagos', website: 'https://glow.example.com', signals: { https: true, hasBookingOrForm: false } },
+    { senderName: 'Ayoola', senderService: 'Shopify CRO & lead generation' },
+    'Mobile checkout button is cut off\nHomepage hero image loads slowly',
+    'We also recorded a free 2-minute video audit walking through your mobile checkout'
+  );
+  assert.ok(brief.gaps[0].includes('Mobile checkout button is cut off'));
+  assert.ok(brief.gaps[1].includes('Homepage hero image loads slowly'));
+  assert.ok(brief.pitchBody.includes('Mobile checkout button is cut off'));
+  assert.ok(brief.pitchBody.includes('Homepage hero image loads slowly'));
+  assert.ok(brief.pitchBody.includes('Social Media Presence:'));
+  assert.ok(brief.pitchBody.includes('Lack of Social Media Presence'));
+  assert.ok(brief.pitchBody.includes('We also recorded a free 2-minute video audit walking through your mobile checkout.'));
+  assert.ok(brief.pitchBody.length > 500, 'Expected detailed multi-paragraph outreach email with all business data');
+});
+
+test('buildRawMimeMessage creates multipart/mixed MIME email with image and file attachments', () => {
+  const pngB64 = Buffer.from('fake-png-bytes').toString('base64');
+  const pdfB64 = Buffer.from('fake-pdf-bytes').toString('base64');
+  const rawB64Url = buildRawMimeMessage({
+    from: 'sender@example.com',
+    to: 'lead@example.com',
+    encodedSubject: '=?UTF-8?B?VGVzdA==?=',
+    body: 'Hello with attachments!',
+    attachments: [
+      { filename: 'audit.png', mimeType: 'image/png', dataBase64: pngB64 },
+      { filename: 'proposal.pdf', mimeType: 'application/pdf', dataBase64: pdfB64 }
+    ]
+  });
+  const decoded = Buffer.from(rawB64Url, 'base64url').toString('utf8');
+  assert.ok(decoded.includes('Content-Type: multipart/mixed; boundary="jobhunta_'));
+  assert.ok(decoded.includes('Content-Type: image/png; name="audit.png"'));
+  assert.ok(decoded.includes('Content-Disposition: attachment; filename="audit.png"'));
+  assert.ok(decoded.includes('Content-Type: application/pdf; name="proposal.pdf"'));
+  assert.ok(decoded.includes(pngB64));
+  assert.ok(decoded.includes(pdfB64));
+});
+
+test('parseBingWebSearchHtml extracts site:myshopify.com and custom-domain stores from Bing web results', () => {
+  const sampleHtml = `
+    <ol id="b_results">
+      <li class="b_algo">
+        <h2><a href="https://lagosglow.myshopify.com/collections/all">Lagos Glow Skincare | Official Store</a></h2>
+        <div class="b_caption"><p>Natural organic skincare products shipped across Lagos and Nigeria.</p></div>
+      </li>
+      <li class="b_algo">
+        <h2><a href="https://www.bing.com/ck/a?!&&p=123&u=a1aHR0cHM6Ly92ZWx2ZXRib3V0aXF1ZS5jb20v">Velvet Boutique - Fashion &amp; Apparel</a></h2>
+        <div class="b_caption"><p>Add to cart and shop our latest dresses.</p></div>
+      </li>
+    </ol>
+  `;
+  const results = parseBingWebSearchHtml(sampleHtml, 'Cosmetics & Skincare', 'Lagos', 1, 1, 'site:myshopify.com "Cosmetics & Skincare" "Lagos"');
+  assert.equal(results.length, 2);
+  assert.equal(results[0].name, 'Lagos Glow Skincare');
+  assert.equal(results[0].website, 'https://lagosglow.myshopify.com');
+  assert.equal(results[0].platform, 'Shopify');
+  assert.equal(results[0].shopifyMeta?.myshopifyDomain, 'lagosglow.myshopify.com');
+  assert.equal(results[1].name, 'Velvet Boutique');
+  assert.equal(results[1].website, 'https://velvetboutique.com');
+});
+
+test('detectPlatform, analyzePageAudit, and generateClientOutreach perform multi-layer audit and generate outreach variants', () => {
+  const sampleHtml = `
+    <!doctype html>
+    <html>
+      <head>
+        <title>Short</title>
+        <script src="https://cdn.shopify.com/s/files/1/shop.js"></script>
+        <script src="http://insecure.example.com/jquery-1.11.3.min.js"></script>
+      </head>
+      <body>
+        <img src="/hero.jpg">
+        <form><input type="text"></form>
+      </body>
+    </html>
+  `;
+  const stack = detectPlatform(sampleHtml, 'https://demo.myshopify.com', {});
+  assert.equal(stack.platform, 'Shopify');
+  assert.ok(stack.cms.includes('Shopify'));
+
+  const audit = analyzePageAudit({
+    url: 'https://demo.myshopify.com',
+    status: 200,
+    ttfbMs: 950,
+    headers: {},
+    html: sampleHtml,
+    robotsTxtOk: false,
+    sitemapXmlOk: false,
+    brokenLinks: [{ url: 'https://demo.myshopify.com/dead', status: 404 }],
+    brokenAssets: []
+  });
+  assert.ok(audit.overallScore < 85);
+  assert.ok(audit.counts.critical >= 3);
+  assert.ok(audit.findings.some(f => f.category === 'bugs' && f.title.includes('viewport')));
+  assert.ok(audit.findings.some(f => f.category === 'bugs' && f.title.includes('broken internal')));
+  assert.ok(audit.findings.some(f => f.category === 'seo' && f.title.includes('meta name="description"')));
+  assert.ok(audit.findings.some(f => f.category === 'performance' && f.title.includes('render-blocking')));
+  assert.ok(audit.findings.some(f => f.category === 'security' && f.title.includes('mixed-content')));
+
+  const outreach = generateClientOutreach(audit, { name: 'Demo Shop', city: 'Lagos', industry: 'Fashion' }, { senderName: 'Ayoola', senderService: 'Shopify CRO' });
+  assert.ok(outreach.executiveSummary.includes('Demo Shop (Platform: Shopify'));
+  assert.ok(outreach.executiveSummary.includes('Socials: None linked'));
+  assert.ok(outreach.variants.coldEmail.body.includes('Shopify'));
+  assert.ok(outreach.variants.detailedEmail.body.length > 250);
+  assert.ok(outreach.variants.dmMessage.includes('Demo Shop'));
+  assert.ok(outreach.variants.loomTalkingPoints.includes('Finding #1'));
+
+  const solutionPack = generateLeadSolutionPack(
+    { name: 'Demo Shop', city: 'Lagos', industry: 'Fashion', platform: 'Shopify', searchRank: 28, auditReport: audit, userSpottedIssues: 'Checkout button hidden on mobile' },
+    { senderName: 'Ayoola', senderService: 'Shopify CRO' }
+  );
+  assert.equal(solutionPack.phases.length, 4);
+  assert.ok(solutionPack.matrix.length >= 4);
+  assert.ok(solutionPack.replyProposalBody.includes('PHASE 1'));
+  assert.ok(solutionPack.replyProposalBody.includes('PHASE 4'));
+  const htmlDoc = buildSolutionPackHtml(solutionPack, { name: 'Demo Shop', auditReport: audit }, { senderName: 'Ayoola' });
+  assert.ok(htmlDoc.includes('Client Solution Pack &amp; 4-Phase Growth Roadmap'));
+});
+
+test('6 Personas filter AI pitches, audit outreach, and solution packs to persona core modules and enforce Added Tools checkbox tier limits', () => {
+  assert.equal(PERSONA_CATALOG.length, 6);
+  const sampleLead = {
+    name: 'Apex Dental Studio',
+    industry: 'Dentists',
+    city: 'Lagos',
+    website: 'https://apexdental.example.com',
+    searchRank: 27,
+    searchPage: 3,
+    rating: '3.9',
+    signals: {
+      https: false,
+      hasMetaDescription: false,
+      hasBookingOrForm: false,
+      hasChatWidget: false,
+      hasAnalytics: false
+    }
+  };
+
+  // 1. Web Developer persona (only web_tech by default — no social media or paid ad pixel noise)
+  const webDevBrief = buildLeadIntelligence(sampleLead, {
+    senderName: 'Ayoola',
+    persona: 'web_dev',
+    addedTools: []
+  }, '', '', 5);
+  assert.equal(webDevBrief.personaId, 'web_dev');
+  assert.deepEqual(webDevBrief.activeModuleKeys, ['web_tech']);
+  assert.ok(webDevBrief.pitchBody.includes('HTTPS'));
+  assert.ok(!webDevBrief.pitchBody.includes('Lack of Social Media Presence'), 'Web Dev pitch should not include Social Media gaps when unchecked');
+  assert.ok(!webDevBrief.pitchBody.includes('Missing Ad & Conversion Tracking Pixels'), 'Web Dev pitch should not include Digital Marketing pixel gaps when unchecked');
+
+  // 2. Digital Marketer persona (only ads_funnel by default)
+  const marketerBrief = buildLeadIntelligence(sampleLead, {
+    senderName: 'Ayoola',
+    persona: 'digital_marketer',
+    addedTools: []
+  }, '', '', 5);
+  assert.equal(marketerBrief.personaId, 'digital_marketer');
+  assert.deepEqual(marketerBrief.activeModuleKeys, ['ads_funnel']);
+  assert.ok(marketerBrief.pitchBody.includes('Missing Ad & Conversion Tracking Pixels'));
+  assert.ok(marketerBrief.pitchBody.includes('Missing Online Lead Capture / Booking Form'));
+  assert.ok(!marketerBrief.pitchBody.includes('Lack of Social Media Presence'));
+
+  // 3. Added Tools Checkbox Tier Limits: Basic = 0, Silver = 1, Gold = 2, Premium/Diamond = All
+  const requestedExtras = ['social_brand', 'seo_local', 'ads_funnel'];
+  const basicState = getActivePersonaModules({ persona: 'web_dev', addedTools: requestedExtras }, 1);
+  assert.equal(basicState.addedTools.length, 0);
+
+  const silverState = getActivePersonaModules({ persona: 'web_dev', addedTools: requestedExtras }, 2);
+  assert.equal(silverState.addedTools.length, 1);
+  assert.deepEqual(silverState.addedTools, ['social_brand']);
+
+  const goldState = getActivePersonaModules({ persona: 'web_dev', addedTools: requestedExtras }, 3);
+  assert.equal(goldState.addedTools.length, 2);
+  assert.deepEqual(goldState.addedTools, ['social_brand', 'seo_local']);
+
+  const diamondState = getActivePersonaModules({ persona: 'web_dev', addedTools: requestedExtras }, 5);
+  assert.equal(diamondState.addedTools.length, 3);
+
+  // When Web Dev checks 'social_brand' on Silver+, Social Media gaps ARE added to their pitch!
+  const webDevPlusSocial = buildLeadIntelligence(sampleLead, {
+    senderName: 'Ayoola',
+    persona: 'web_dev',
+    addedTools: ['social_brand']
+  }, '', '', 2);
+  assert.ok(webDevPlusSocial.pitchBody.includes('Lack of Social Media Presence'));
+});
+
+test('Cloudflare cfemail, obfuscated [at]/[dot], JSON-LD, and email ranking work accurately', () => {
+  // Encode "founder@glowbrand.co" with XOR key 0x2a -> "2a4c455f444e4f586a4d46455d48584b444e044945"
+  const plain = 'founder@glowbrand.co';
+  const key = 0x2a;
+  const hex = key.toString(16).padStart(2, '0') + [...plain].map(ch => (ch.charCodeAt(0) ^ key).toString(16).padStart(2, '0')).join('');
+  assert.equal(decodeCloudflareEmail(hex), plain);
+
+  const html = `
+    <html>
+      <script type="application/ld+json">{"@type":"LocalBusiness","email":"sales@glowbrand.co"}</script>
+      <a class="__cf_email__" data-cfemail="${hex}">[email&#160;protected]</a>
+      <p>Contact us at noreply@glowbrand.co or hello [at] glowbrand [dot] co or user@sentry.io</p>
+    </html>
+  `;
+  const extracted = extractEmailsFromHtml(html, 'glowbrand.co');
+  assert.ok(extracted.includes('founder@glowbrand.co'));
+  assert.ok(extracted.includes('sales@glowbrand.co'));
+  assert.ok(extracted.includes('hello@glowbrand.co'));
+  assert.ok(!extracted.includes('user@sentry.io'));
+  // noreply@ must rank last behind founder/sales/hello
+  assert.equal(extracted.at(-1), 'noreply@glowbrand.co');
+  assert.ok(['founder@glowbrand.co', 'sales@glowbrand.co', 'hello@glowbrand.co'].includes(extracted[0]));
+});
+
+test('Bing RSS, DuckDuckGo Lite, Platform Footprints, Reddit Buyer Filter, and Gold 1/day quota rules work cleanly', () => {
+  // 1. Tier Advanced Discovery Limits: Basic=0, Silver=0, Gold=1/day, Premium=null, Diamond=null
+  assert.equal(USER_TIERS.basic.dailyAdvancedSearchLimit, 0);
+  assert.equal(USER_TIERS.silver.dailyAdvancedSearchLimit, 0);
+  assert.equal(USER_TIERS.gold.dailyAdvancedSearchLimit, 1);
+  assert.equal(USER_TIERS.premium.dailyAdvancedSearchLimit, null);
+  assert.equal(USER_TIERS.diamond.dailyAdvancedSearchLimit, null);
+
+  // 2. Bing RSS XML parser filters directories & extracts clean stores
+  const rssXml = `<?xml version="1.0"?><rss><channel>
+    <item><title>Aura Skincare | Official Store</title><link>https://auraskincare.myshopify.com/collections/all</link><description>Organic skincare in Austin.</description></item>
+    <item><title>Top 10 Skincare on Yelp</title><link>https://www.yelp.com/search?find_desc=skincare</link><description>Directory noise</description></item>
+  </channel></rss>`;
+  const rssItems = parseBingRssXml(rssXml, 'Skincare', 'Austin', 1, 'site:myshopify.com skincare');
+  assert.equal(rssItems.length, 1);
+  assert.equal(rssItems[0].platform, 'Shopify');
+  assert.equal(rssItems[0].website, 'https://auraskincare.myshopify.com');
+
+  // 3. DuckDuckGo HTML Lite parser decodes uddg= redirect links and skips Yelp/directories
+  const ddgHtml = `
+    <div class="result__body">
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fvelvetcoffee.co%2Fshop&amp;rut=123">Velvet Coffee Roasters - Shop</a>
+      <a class="result__snippet">Specialty coffee roasters with Klaviyo newsletter.</a>
+    </div>
+    <div class="result__body">
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.tripadvisor.com%2FRestaurant">TripAdvisor</a>
+    </div>
+  `;
+  const ddgItems = parseDuckDuckGoHtml(ddgHtml, 'Coffee', 'Denver', 1, 'coffee klaviyo');
+  assert.equal(ddgItems.length, 1);
+  assert.equal(ddgItems[0].website, 'https://velvetcoffee.co');
+  assert.equal(ddgItems[0].discoveryProvider, 'DuckDuckGo');
+
+  // 4. Platform & Email-Marketing footprint queries
+  assert.ok(PLATFORM_DISCOVERY_GROUPS.length >= 2);
+  assert.ok(Object.keys(REDDIT_SUBREDDIT_PACKS).includes('hiring'));
+  const klaviyoQueries = platformFootprintQueries('skincare', 'London', 'Klaviyo');
+  assert.ok(klaviyoQueries.some(q => /klaviyo/i.test(q)));
+
+  // 5. Reddit Buyer-Intent Classifier accepts [Hiring] & owner pain points, rejects [For Hire] sellers
+  const seller = classifyRedditPostIntent('[For Hire] Experienced Shopify & Web Developer ($40/hr)', 'Check my portfolio...', 'For Hire', 'forhire');
+  assert.equal(seller.validBuyer, false);
+
+  const buyer = classifyRedditPostIntent('[Hiring] Looking for a Shopify developer to redesign our store ($1,500 budget)', 'Our site is https://lumina-pets.com and email founder@lumina-pets.com', 'Hiring', 'forhire');
+  assert.equal(buyer.validBuyer, true);
+  assert.equal(buyer.intentType, 'Hiring Now');
+  assert.equal(buyer.budgetHint, '$1,500 budget');
+  assert.equal(buyer.externalWebsite, 'https://lumina-pets.com');
+  assert.equal(buyer.extractedEmail, 'founder@lumina-pets.com');
+
+  const ownerPain = classifyRedditPostIntent('Why is my Shopify store getting traffic from Facebook ads but not converting?', 'We get 400 clicks a day to my store https://nordicgear.shop but 0 sales.', '', 'smallbusiness');
+  assert.equal(ownerPain.validBuyer, true);
+  assert.equal(ownerPain.intentType, 'Business Pain Point');
+  assert.equal(ownerPain.externalWebsite, 'https://nordicgear.shop');
+});
+
+test('extractWebsiteInsights captures ogImage, siteImages with missing-alt flags, and keyLinks for AI Research Evidence', () => {
+  const sampleHtml = `
+    <html>
+      <head>
+        <title>Bright Smile Dental | Austin TX</title>
+        <meta property="og:image" content="https://brightsmile.example/assets/social-share.jpg">
+        <link rel="apple-touch-icon" href="/apple-icon.png">
+      </head>
+      <body>
+        <h1>Modern Cosmetic Dentistry in Austin</h1>
+        <a href="/book-online">Book Appointment</a>
+        <a href="/pricing">Services & Pricing</a>
+        <img src="/images/clinic-hero.jpg" alt="Bright Smile Reception">
+        <img src="/images/before-after.jpg">
+        <img src="/images/pixel.gif" width="1" height="1">
+      </body>
+    </html>
+  `;
+  const info = extractWebsiteInsights(sampleHtml, 'https://brightsmile.example');
+  assert.equal(info.logoUrl, 'https://brightsmile.example/apple-icon.png');
+  assert.equal(info.ogImage, 'https://brightsmile.example/assets/social-share.jpg');
+  assert.equal(info.siteImages.length, 2);
+  assert.equal(info.siteImages[0].url, 'https://brightsmile.example/images/clinic-hero.jpg');
+  assert.equal(info.siteImages[0].missingAlt, false);
+  assert.equal(info.siteImages[1].url, 'https://brightsmile.example/images/before-after.jpg');
+  assert.equal(info.siteImages[1].missingAlt, true);
+  assert.ok(info.keyLinks.some(l => l.url === 'https://brightsmile.example/book-online' && l.label === 'Book Appointment'));
+  assert.ok(info.ctaButtons.includes('Book Appointment'));
+
+  // Verify deep schemaTypes + blockingScriptUrls + rich multipart/alternative + attachment MIME
+  const deepHtml = `
+    <html>
+      <head>
+        <script type="application/ld+json">{"@type":"DentalClinic","name":"Bright Smile"}</script>
+        <script src="https://brightsmile.example/js/render-blocker.js"></script>
+        <script src="https://brightsmile.example/js/async-bundle.js" defer></script>
+      </head>
+      <body><a href="/quote">Get a Free Quote</a></body>
+    </html>
+  `;
+  const deep = extractWebsiteInsights(deepHtml, 'https://brightsmile.example');
+  assert.deepEqual(deep.schemaTypes, ['DentalClinic']);
+  assert.deepEqual(deep.blockingScriptUrls, ['https://brightsmile.example/js/render-blocker.js']);
+  assert.ok(deep.ctaButtons.includes('Get a Free Quote'));
+
+  const rawRich = buildRawMimeMessage({
+    from: 'sender@example.com',
+    to: 'client@brightsmile.example',
+    encodedSubject: 'Audit Report',
+    body: 'Plain text audit summary',
+    htmlBody: '<div><p>Rich HTML audit summary with <a href="https://brightsmile.example">clickable link</a></p></div>',
+    attachments: [
+      { filename: 'research-evidence.html', mimeType: 'text/html', dataBase64: Buffer.from('<h1>Proof</h1>').toString('base64') },
+      { filename: 'hero-shot.png', mimeType: 'image/png', dataBase64: Buffer.from('fakepng').toString('base64') }
+    ]
+  });
+  const decodedMime = Buffer.from(rawRich, 'base64url').toString('utf8');
+  assert.match(decodedMime, /Content-Type: multipart\/mixed/);
+  assert.match(decodedMime, /Content-Type: multipart\/alternative/);
+  assert.match(decodedMime, /Content-Type: text\/html; charset="UTF-8"/);
+  assert.match(decodedMime, /filename="research-evidence\.html"/);
+  assert.match(decodedMime, /filename="hero-shot\.png"/);
+});
+
+test('Progressive search page depth ladder enforces Basic=8, Silver=11, Gold=15, Premium=19, Diamond=25+ Full', () => {
+  assert.equal(getMaxSearchPagesForTier(1), 8);
+  assert.equal(getMaxSearchPagesForTier(2), 11);
+  assert.equal(getMaxSearchPagesForTier(3), 15);
+  assert.equal(getMaxSearchPagesForTier(4), 19);
+  assert.equal(getMaxSearchPagesForTier(5), 25);
+
+  assert.equal(USER_TIERS.basic.maxSearchPages, 8);
+  assert.equal(USER_TIERS.silver.maxSearchPages, 11);
+  assert.equal(USER_TIERS.gold.maxSearchPages, 15);
+  assert.equal(USER_TIERS.premium.maxSearchPages, 19);
+  assert.equal(USER_TIERS.diamond.maxSearchPages, 25);
+
+  const basicAll = getSearchOffsets('all', false, 1);
+  assert.equal(basicAll.at(0).page, 1);
+  assert.equal(basicAll.at(-1).page, 8);
+
+  const silverAll = getSearchOffsets('all', false, 2);
+  assert.equal(silverAll.at(-1).page, 11);
+  const silverLow = getSearchOffsets('low', false, 2);
+  assert.equal(silverLow.at(0).page, 3);
+  assert.equal(silverLow.at(-1).page, 11);
+
+  const goldDeep = getSearchOffsets('deep_15', false, 3);
+  assert.equal(goldDeep.at(0).page, 6);
+  assert.equal(goldDeep.at(-1).page, 15);
+
+  const premiumUltra = getSearchOffsets('deep_19', false, 4);
+  assert.equal(premiumUltra.at(0).page, 9);
+  assert.equal(premiumUltra.at(-1).page, 19);
+
+  const diamondFull = getSearchOffsets('deep_full', false, 5);
+  assert.equal(diamondFull.at(0).page, 1);
+  assert.equal(diamondFull.at(-1).page, 25);
+  assert.equal(diamondFull.at(-1).first, 241);
+});
+
+test('Omnichannel discovery packs, intermediary URL classifier, crt.sh parser, and channel-aware Dossier pitches work end-to-end', () => {
+  // 1. Discovery packs & marketplace footprint queries
+  assert.ok(SOCIAL_DIRECTORY_PACKS.link_in_bio.sites.includes('linktr.ee'));
+  assert.ok(SOCIAL_DIRECTORY_PACKS.booking_beauty.sites.includes('booksy.com'));
+  assert.ok(LAUNCH_DOMAIN_MODES.both && LAUNCH_DOMAIN_MODES.crt_sh && LAUNCH_DOMAIN_MODES.product_launch);
+  assert.equal(REDDIT_SUBREDDIT_PACKS.job_boards.kind, 'job_boards');
+  assert.equal(REDDIT_SUBREDDIT_PACKS.ad_funnels.kind, 'ad_funnels');
+
+  const etsyQueries = platformFootprintQueries('candles', 'Austin', 'Etsy Shop');
+  assert.ok(etsyQueries[0].startsWith('site:etsy.com/shop'));
+  assert.ok(etsyQueries[0].includes('"Austin"'));
+
+  // 2. Intermediary / rented platform URL classifier & multi-tenant identity preservation
+  assert.deepEqual(classifyRentedOrIntermediaryUrl('https://linktr.ee/glowstudio'), {
+    isIntermediary: true,
+    host: 'linktr.ee',
+    kind: 'link_in_bio'
+  });
+  assert.deepEqual(classifyRentedOrIntermediaryUrl('https://boards.greenhouse.io/acmecorp'), {
+    isIntermediary: true,
+    host: 'boards.greenhouse.io',
+    kind: 'job_board'
+  });
+  assert.deepEqual(classifyRentedOrIntermediaryUrl('https://www.etsy.com/shop/LuxeCandles'), {
+    isIntermediary: true,
+    host: 'etsy.com',
+    kind: 'marketplace'
+  });
+  assert.deepEqual(classifyRentedOrIntermediaryUrl('https://www.producthunt.com/posts/superflow'), {
+    isIntermediary: true,
+    host: 'producthunt.com',
+    kind: 'launch'
+  });
+  assert.equal(classifyRentedOrIntermediaryUrl('https://acmedental.com').isIntermediary, false);
+
+  assert.equal(websiteIdentity(new URL('https://linktr.ee/glowstudio')), 'linktr.ee/glowstudio');
+  assert.equal(websiteIdentity(new URL('https://boards.greenhouse.io/acmecorp/jobs/123')), 'boards.greenhouse.io/acmecorp');
+  assert.equal(websiteIdentity(new URL('https://www.etsy.com/shop/LuxeCandles')), 'etsy.com/shop/LuxeCandles');
+
+  // 3. allowAllHosts preserves Linktree / directory URLs in Bing RSS & DuckDuckGo parsers
+  const linkBioRss = `<?xml version="1.0"?><rss><channel>
+    <item><title>Glow Brow Studio | Linktree</title><link>https://linktr.ee/glowbrowstudio</link><description>Book lashes &amp; brows in Miami.</description></item>
+  </channel></rss>`;
+  const parsedBio = parseBingRssXml(linkBioRss, 'Beauty Salon', 'Miami', 1, 'site:linktr.ee "Miami"', true);
+  assert.equal(parsedBio.length, 1);
+  assert.equal(parsedBio[0].website, 'https://linktr.ee/glowbrowstudio');
+
+  // 4. crt.sh Certificate Transparency parser cleans wildcards and filters infra/staging noise
+  const crtRows = [
+    { id: 901, name_value: '*.brightdentalclinic.com\nbrightdentalclinic.com', entry_timestamp: '2026-11-26T10:15:00' },
+    { id: 902, name_value: 'staging.brightdentalclinic.com', entry_timestamp: '2026-11-27T08:00:00' },
+    { id: 903, name_value: 'cdn.cloudflare.net', entry_timestamp: '2026-11-27T09:00:00' },
+    { id: 904, name_value: 'lumina-wellness.co', entry_timestamp: '2026-11-27T11:30:00' }
+  ];
+  const crtLeads = parseCrtShCertificates(crtRows, 'Dental', 'Austin');
+  assert.equal(crtLeads.length, 2);
+  assert.equal(crtLeads[0].website, 'https://lumina-wellness.co');
+  assert.equal(crtLeads[0].channelMeta.channel, 'new_domain');
+  assert.equal(crtLeads[0].channelMeta.certIssuedAt, '2026-11-27');
+  assert.equal(crtLeads[1].website, 'https://brightdentalclinic.com');
+
+  // 5. Channel-aware Business Dossier intelligence & gap pitches
+  const newDomainBrief = buildLeadIntelligence({
+    name: 'Lumina Wellness',
+    industry: 'Wellness',
+    city: 'Austin',
+    website: 'https://lumina-wellness.co',
+    channelMeta: { channel: 'new_domain', certIssuedAt: '2026-11-27', hasStandaloneSite: true }
+  }, { senderName: 'Ayoola' });
+  assert.match(newDomainBrief.overview, /newly registered business domain/i);
+  assert.ok(newDomainBrief.gaps.some(g => /Brand-New Domain Launch Readiness/i.test(g)));
+
+  const linkBioBrief = buildLeadIntelligence({
+    name: 'Glow Brow Studio',
+    industry: 'Beauty Salon',
+    city: 'Miami',
+    website: 'https://linktr.ee/glowbrowstudio',
+    signals: { rentedPlatformOnly: true },
+    channelMeta: { channel: 'link_in_bio', rentedPlatform: 'linktr.ee', hasStandaloneSite: false }
+  }, { senderName: 'Ayoola' });
+  assert.match(linkBioBrief.overview, /without a dedicated standalone website/i);
+  assert.ok(linkBioBrief.gaps.some(g => /Relying on Rented Platform/i.test(g)));
+
+  const jobBoardBrief = buildLeadIntelligence({
+    name: 'Acme Health',
+    industry: 'Healthcare SaaS',
+    city: 'Remote',
+    website: 'https://acmehealth.io',
+    discoveryProvider: 'Greenhouse',
+    channelMeta: { channel: 'job_board', openRole: 'Senior Shopify & Growth Marketer', hasStandaloneSite: true }
+  }, { senderName: 'Ayoola', persona: 'digital_marketer' });
+  assert.match(jobBoardBrief.overview, /actively hiring \(Senior Shopify & Growth Marketer\)/i);
+  assert.ok(jobBoardBrief.gaps.some(g => /Active Hiring Bottleneck/i.test(g)));
+});
+
+test('Omnichannel tier reservation grants unlimited runs to Premium & Diamond, 1/day to Gold, and skips without throwing on Basic/Silver', async () => {
+  const basicQuota = getUserQuotaStatus({ tier: 'basic' });
+  const silverQuota = getUserQuotaStatus({ tier: 'silver' });
+  const goldQuota = getUserQuotaStatus({ tier: 'gold' });
+  const premiumQuota = getUserQuotaStatus({ tier: 'premium' });
+  const diamondQuota = getUserQuotaStatus({ tier: 'diamond' });
+
+  // Verify getAdvancedSearchUsage preserves null (unlimited) for Premium & Diamond instead of coalescing to 0
+  assert.equal(getAdvancedSearchUsage('test-basic-u', basicQuota).limit, 0);
+  assert.equal(getAdvancedSearchUsage('test-silver-u', silverQuota).limit, 0);
+  assert.equal(getAdvancedSearchUsage('test-gold-u', goldQuota).limit, 1);
+  assert.equal(getAdvancedSearchUsage('test-premium-u', premiumQuota).limit, null);
+  assert.equal(getAdvancedSearchUsage('test-diamond-u', diamondQuota).limit, null);
+
+  // Basic & Silver skip omnichannel cleanly without throwing
+  const basicRes = await tryReserveOmnichannelQuota('test-basic-u', basicQuota);
+  assert.equal(basicRes.allowed, false);
+  assert.equal(basicRes.reason, 'tier_locked');
+
+  const silverRes = await tryReserveOmnichannelQuota('test-silver-u', silverQuota);
+  assert.equal(silverRes.allowed, false);
+
+  // Gold allows 1st run of the day, then gracefully skips 2nd run without throwing
+  const goldUser = 'test-gold-run-' + Date.now();
+  const goldFirst = await tryReserveOmnichannelQuota(goldUser, goldQuota);
+  assert.equal(goldFirst.allowed, true);
+  assert.ok(goldFirst.chargedOn);
+  const goldSecond = await tryReserveOmnichannelQuota(goldUser, goldQuota);
+  assert.equal(goldSecond.allowed, false);
+  assert.equal(goldSecond.reason, 'daily_gold_used');
+
+  // Premium & Diamond allow unlimited runs consecutively
+  for (let i = 0; i < 5; i++) {
+    const premRes = await tryReserveOmnichannelQuota('test-premium-u', premiumQuota);
+    assert.equal(premRes.allowed, true);
+    assert.equal(premRes.unlimited, true);
+    const diaRes = await tryReserveOmnichannelQuota('test-diamond-u', diamondQuota);
+    assert.equal(diaRes.allowed, true);
+    assert.equal(diaRes.unlimited, true);
+  }
+});
+
+test('Admin cPanel RBAC, Super-Admin provisioning (admin@jobhunta.com), MRR calculation, and overview metrics work cleanly', async () => {
+  assert.equal(SUPER_ADMIN_EMAIL, 'admin@jobhunta.com');
+  assert.equal(isAdminUser('admin@jobhunta.com'), true);
+  assert.equal(isAdminUser('ADMIN@JOBHUNTA.COM'), true);
+  assert.equal(isAdminUser({ email: 'regular-user@example.com' }), false);
+
+  const superQuota = getUserQuotaStatus({ email: 'admin@jobhunta.com', tier: 'basic' });
+  assert.equal(superQuota.tier, 'diamond');
+  assert.equal(superQuota.level, 5);
+  assert.equal(superQuota.dailySearchLimit, null);
+
+  const catalog = getEffectiveTierCatalog();
+  assert.equal(catalog.silver.monthlyUsd, 29);
+  assert.equal(catalog.gold.monthlyUsd, 79);
+  assert.equal(catalog.premium.monthlyUsd, 199);
+  assert.equal(catalog.diamond.monthlyUsd, 499);
+
+  const overview = await computeAdminOverview();
+  assert.ok(overview.kpis.totalUsers >= 1);
+  assert.ok(Array.isArray(overview.users));
+  assert.ok(overview.users.some(u => u.email === 'admin@jobhunta.com' && u.isAdmin === true));
+  assert.equal(overview.dailySeries.length, 14);
+  assert.ok(Array.isArray(overview.promoCodes));
+  assert.ok(overview.systemHealth && typeof overview.systemHealth.memoryRssMb === 'number');
+
+  // Verify standalone /admin HTML & JS assets exist and exclude customer workspace tabs
+  const { readFile: rf } = await import('node:fs/promises');
+  const adminHtml = await rf(new URL('../public/admin.html', import.meta.url), 'utf8');
+  assert.match(adminHtml, /ADMIN CPANEL &amp; CRM/);
+  assert.ok(!adminHtml.includes('Business Dossier'));
+  assert.ok(!adminHtml.includes('Find Businesses'));
+});
+
+test('B2B Intelligence: signature & job-change extractor, Bombora/visitor intent surge, AI Lead Scoring, 5 multichannel sequences, Cold Call battlecards, and B2B Index deduplication work end-to-end', () => {
+  // 1. Business Signature & Job-Change Detector
+  const replyWithSig = `Hi Ayoola,\n\nLet's chat Thursday afternoon.\n\nBest regards,\nSarah Miller\nMarketing Director\nLumina Dental Group\n+1 (512) 555-0194\nhttps://luminadental.com`;
+  const sig = extractSignatureDetails(replyWithSig);
+  assert.equal(sig.roleTitle, 'Marketing Director');
+  assert.match(sig.businessPhone, /512/);
+  assert.equal(sig.website, 'https://luminadental.com');
+  assert.equal(sig.jobChangeDetected, false);
+
+  const autoLeft = `Automatic reply: Sarah Miller is no longer with the company. Please direct inquiries to info@luminadental.com.`;
+  const leftSig = extractSignatureDetails(autoLeft);
+  assert.equal(leftSig.jobChangeDetected, true);
+
+  // 2. Buyer-Intent Surge + AI Lead Scoring (Hot A+ vs Bounced/Cold)
+  const hotProspect = {
+    name: 'Glow Botanics',
+    industry: 'Skincare',
+    city: 'Austin',
+    website: 'https://glowbotanics.myshopify.com',
+    platform: 'Shopify',
+    techStack: ['Meta Pixel'],
+    email: 'founder@glowbotanics.com',
+    emailStatus: 'verified_active',
+    phone: '+15125550188',
+    searchRank: 34,
+    auditReport: { overallScore: 51 },
+    visitorHits: [{ pageUrl: '/pricing', time: new Date().toISOString() }],
+    intentTopics: [{ topic: 'Conversion Rate Optimization', surgeScore: 85 }]
+  };
+  const intentRes = computeIntentSignals(hotProspect);
+  assert.equal(intentRes.surgeLevel, 'High Surge');
+  assert.ok(intentRes.surgeScore >= 65);
+  assert.ok(intentRes.signals.some(s => s.type === 'website_visitor'));
+  assert.ok(intentRes.signals.some(s => s.type === 'bombora_surge'));
+
+  const scoredHot = scoreLead(hotProspect, { persona: 'shopify_cro' }, 5);
+  assert.ok(scoredHot.score >= 82, `Expected Hot A+ score >= 82, got ${scoredHot.score}`);
+  assert.equal(scoredHot.grade, 'A+');
+  assert.equal(scoredHot.label, 'Hot');
+
+  const bouncedLead = { ...hotProspect, visitorHits: [], intentTopics: [], emailStatus: 'bounced', classification: 'bounced' };
+  const scoredBounced = scoreLead(bouncedLead, { persona: 'shopify_cro' }, 5);
+  assert.equal(scoredBounced.breakdown.reachability, 4); // 0 for bounced email + 4 for valid phone fallback
+  const bouncedNoPhone = { ...bouncedLead, phone: '' };
+  assert.equal(scoreLead(bouncedNoPhone, { persona: 'shopify_cro' }, 5).breakdown.reachability, 0);
+
+  // 3. 5 Multichannel Sequences + Cold Call Battlecards + Starter Playbook
+  assert.equal(SALES_SEQUENCES_CATALOG.length, 5);
+  assert.ok(SALES_SEQUENCES_CATALOG[0].steps.some(s => s.channel === 'email'));
+  assert.ok(SALES_SEQUENCES_CATALOG[0].steps.some(s => s.channel === 'call'));
+  assert.equal(STARTER_LEADGEN_TIPS.length, 3);
+
+  const callScript = generateColdCallPlaybook(hotProspect, { senderName: 'Ayoola', senderService: 'Shopify CRO' });
+  assert.match(callScript.opener, /Glow Botanics/);
+  assert.equal(callScript.objections.length, 4);
+
+  // 4. Shared B2B Contact Index key & deduplicated upsert
+  assert.equal(b2bRecordKey({ website: 'https://www.luminadental.com/contact' }), 'dom:luminadental.com');
+  const rec1 = upsertB2bCompanyRecord({ name: 'Lumina Dental', website: 'https://luminadental.com', techStack: ['WordPress'], email: 'hello@luminadental.com' }, { mxValid: true });
+  const rec2 = upsertB2bCompanyRecord({ name: 'Lumina Dental', website: 'https://www.luminadental.com', techStack: ['Google Analytics'] }, { verifiedActive: true, roleTitle: 'Owner' });
+  assert.equal(rec1.key, rec2.key);
+  assert.equal(rec2.emailStatus, 'verified_active');
+  assert.equal(rec2.roleTitle, 'Owner');
+  assert.ok(rec2.techStack.includes('WordPress') && rec2.techStack.includes('Google Analytics'));
+});
+
+test('Non-Stop 35s Auto-Relay: stage planner, encrypted relay token, and multi-chunk stream continuation work with zero duplicates', async () => {
+  assert.equal(SCRAPE_CHUNK_BUDGET_MS, 35000);
+
+  // 1. Sealed Relay Continuation Token round-trips and enforces userId ownership
+  const token = createScrapeContinuationToken({
+    uid: 'user-777',
+    industry: 'Dentists',
+    city: 'Houston',
+    rankMode: 'all',
+    sourceType: 'all',
+    tierLevel: 4,
+    omnichannelAllowed: true,
+    nonStop: true
+  });
+  const verified = verifyScrapeContinuationToken(token, 'user-777');
+  assert.ok(verified);
+  assert.equal(verified.industry, 'Dentists');
+  assert.equal(verified.omnichannelAllowed, true);
+  assert.equal(verifyScrapeContinuationToken(token, 'another-user'), null);
+  assert.equal(verifyScrapeContinuationToken('tampered.token.value', 'user-777'), null);
+
+  // 2. Stage Planner generates Local Batches, Omnichannel Waves 1–3, Query Variations, Shifted-Pin Zones & Active OSM Sweep
+  const stages = buildScrapeStagePlan({
+    cleanIndustry: 'Dentists',
+    cleanCity: 'Houston',
+    rankMode: 'all',
+    tierLevel: 5,
+    sourceType: 'all',
+    omnichannelAllowed: true,
+    subLocations: ['Houston'],
+    nonStop: true
+  });
+  const stageIds = stages.map(s => s.id);
+  assert.ok(stageIds.includes('omni-wave-1') && stageIds.includes('omni-wave-2') && stageIds.includes('omni-wave-3'));
+  assert.ok(stageIds.includes('nonstop-query-variations'));
+  assert.ok(stageIds.some(id => id.startsWith('nonstop-zones-')));
+  assert.ok(stageIds.includes('osm-directory-sweep'));
+  assert.ok(stages.length >= 10, `Expected >= 10 resumable stages, got ${stages.length}`);
+
+  // 3. Multi-Chunk Stream Handoff: emits {type: 'continue', nextStage} on chunk budget and finishes with {type: 'done'} on next chunk
+  const makeMockRes = () => {
+    const lines = [];
+    return {
+      lines,
+      writableEnded: false,
+      writeHead() {},
+      on() {},
+      write(str) { lines.push(...String(str).split('\n').filter(Boolean).map(l => JSON.parse(l))); },
+      end() { this.writableEnded = true; }
+    };
+  };
+
+  const mockStages = [
+    {
+      id: 's0',
+      label: 'Stage 0',
+      run: async ({ emitBusinesses }) => {
+        await emitBusinesses([
+          { id: 'lead-1', name: 'Alpha Dental', website: 'https://alphadental.com', industry: 'Dentists', city: 'Houston' },
+          { id: 'lead-2', name: 'Beta Dental', website: 'https://betadental.com', industry: 'Dentists', city: 'Houston' }
+        ]);
+        await new Promise(r => setTimeout(r, 230));
+      }
+    },
+    {
+      id: 's1',
+      label: 'Stage 1',
+      run: async ({ emitBusinesses }) => {
+        await emitBusinesses([
+          // Duplicate domain from Chunk #1 should be skipped cleanly!
+          { id: 'lead-dup', name: 'Alpha Dental Copy', website: 'https://www.alphadental.com/about', industry: 'Dentists', city: 'Houston' },
+          { id: 'lead-3', name: 'Gamma Orthodontics', website: 'https://gammaortho.com', industry: 'Dentists', city: 'Houston' }
+        ]);
+      }
+    }
+  ];
+
+  // Chunk #1 (startStage = 0, budget = 200ms) -> completes Stage 0 and hands off with 'continue' for nextStage = 1
+  const res1 = makeMockRes();
+  await streamSearch(res1, 'Dentists', 'Houston', 'all', async n => n, async () => {}, 4, {
+    userId: 'user-777',
+    startStage: 0,
+    chunkBudgetMs: 200,
+    overrideSubLocations: ['Houston'],
+    customStages: mockStages
+  });
+  const contEvt = res1.lines.find(e => e.type === 'continue');
+  assert.ok(contEvt, 'Expected Chunk #1 to emit a continue handoff event');
+  assert.equal(contEvt.nextStage, 1);
+  assert.ok(contEvt.relayToken);
+  const chunk1Biz = res1.lines.filter(e => e.type === 'business').map(e => e.item.id);
+  assert.deepEqual(chunk1Biz, ['lead-1', 'lead-2']);
+
+  // Chunk #2 (resuming at startStage = 1 with priorSeenIds + priorSeenDomains) -> skips duplicate & finishes with 'done'
+  const res2 = makeMockRes();
+  await streamSearch(res2, 'Dentists', 'Houston', 'all', async n => n, async () => {}, 4, {
+    userId: 'user-777',
+    startStage: contEvt.nextStage,
+    relayToken: contEvt.relayToken,
+    priorSeenIds: ['lead-1', 'lead-2'],
+    priorSeenDomains: ['alphadental.com', 'betadental.com'],
+    totalFoundSoFar: 2,
+    chunkBudgetMs: 200,
+    overrideSubLocations: ['Houston'],
+    customStages: mockStages
+  });
+  const chunk2Biz = res2.lines.filter(e => e.type === 'business').map(e => e.item.id);
+  assert.deepEqual(chunk2Biz, ['lead-3']);
+  const doneEvt = res2.lines.find(e => e.type === 'done');
+  assert.ok(doneEvt, 'Expected Chunk #2 to finish with done event');
+  assert.equal(doneEvt.totalFound, 3);
+});
+
+test('cron-job.org <24s budget: CRON_SAFE_BUDGET_MS=22000 checkpoints evidence before 30s timeout and completes draft on next tick', async () => {
+  assert.equal(CRON_SAFE_BUDGET_MS, 22000);
+
+  let storedJob = {
+    user_id: 'user-cron-1',
+    fingerprint: 'fp-brightsmile',
+    business: { name: 'Bright Smile Dental', city: 'Lagos', website: 'https://brightsmile.example' },
+    stage: 'queued',
+    evidence: null,
+    dossier: null,
+    attempts: 0,
+    lease_until: null
+  };
+
+  const mockRowsFn = async (_table, _filters, method, patchBody) => {
+    if (method === 'PATCH') {
+      storedJob = { ...storedJob, ...patchBody };
+      return [storedJob];
+    }
+    return [storedJob];
+  };
+
+  let crawlCalls = 0;
+  let draftCalls = 0;
+  const mockCollectEvidence = async () => {
+    crawlCalls++;
+    return {
+      sources: [{ url: 'https://brightsmile.example/about', title: 'About', content: 'Family dental clinic in Victoria Island offering implants and whitening.', kind: 'website' }],
+      contacts: [{ email: 'hello@brightsmile.example', url: 'https://brightsmile.example/contact' }],
+      webSearchAvailable: true
+    };
+  };
+  const mockDraftOutreach = async (_biz, evidence) => {
+    draftCalls++;
+    return validateResearchDraft({
+      summary: 'Dental clinic in Lagos',
+      reason: 'Strong local fit',
+      fit: 'fit',
+      subject: 'Quick idea for Bright Smile Dental',
+      body: 'Hi team, noticed you are a Family dental clinic in Victoria Island offering implants and whitening.',
+      findings: [{ source: 0, statement: 'Offers implants and whitening', quote: 'Family dental clinic in Victoria Island' }]
+    }, evidence);
+  };
+
+  // Tick #1: Tight remaining clock (5.5s left -> <7.0s Gemini threshold): saves evidence & defers cleanly under <24s!
+  const tick1 = await runResearchJob(storedJob, {
+    deadline: Date.now() + 5500,
+    discoveryRowsFn: mockRowsFn,
+    preloadedAccount: { id: 'user-cron-1', email: 'owner@example.com' },
+    preloadedWorkspace: { settings: { senderName: 'Ayoola', senderService: 'Web & SEO' }, leads: [] },
+    collectEvidenceFn: mockCollectEvidence,
+    draftOutreachFn: mockDraftOutreach
+  });
+  assert.equal(tick1.outcome, 'deferred');
+  assert.equal(tick1.stage, 'evidence');
+  assert.equal(crawlCalls, 1);
+  assert.equal(draftCalls, 0);
+  assert.equal(storedJob.lease_until, null);
+  assert.equal(storedJob.attempts, 0);
+  assert.ok(storedJob.evidence?.sources?.length === 1);
+
+  // Tick #2 (next 5-minute cron-job.org tick): Skips crawling, runs Gemini draft, and finishes as 'ready'!
+  const tick2 = await runResearchJob(storedJob, {
+    deadline: Date.now() + CRON_SAFE_BUDGET_MS,
+    discoveryRowsFn: mockRowsFn,
+    preloadedAccount: { id: 'user-cron-1', email: 'owner@example.com' },
+    preloadedWorkspace: { settings: { senderName: 'Ayoola', senderService: 'Web & SEO' }, leads: [] },
+    collectEvidenceFn: mockCollectEvidence,
+    draftOutreachFn: mockDraftOutreach
+  });
+  assert.equal(tick2.outcome, 'completed');
+  assert.equal(tick2.stage, 'ready');
+  assert.equal(crawlCalls, 1, 'Should reuse checkpointed evidence without re-crawling');
+  assert.equal(draftCalls, 1);
+  assert.equal(storedJob.dossier?.outreach?.subject, 'Quick idea for Bright Smile Dental');
+});
+
+test('Folder intake preview deduplicates across folders, links existing jobs, isolates snapshot batches, and separates Research complete from Sent', () => {
+  const existingSharedJob = {
+    fingerprint: 'a'.repeat(64),
+    stage: 'ready',
+    research_mode: 'standard',
+    business: { id: 'lead-shared', name: 'Apex Skincare', city: 'Lagos', website: 'https://apexskincare.com', industry: 'Skincare' }
+  };
+
+  const savedLeads = [
+    // 1. Fresh eligible lead
+    { id: 'l-1', folder: 'Skincare · Lagos', name: 'velvet glow', city: 'Lagos', website: 'https://velvetglow.ng', industry: 'Skincare', threads: [] },
+    // 2. Duplicate domain inside the same folder (should be deduplicated!)
+    { id: 'l-1-dup', folder: 'Skincare · Lagos', name: 'Velvet Glow Store', city: 'Lagos', website: 'https://www.velvetglow.ng/shop', industry: 'Skincare', threads: [] },
+    // 3. Already in research from another folder (should link existing job without duplicating!)
+    { id: 'lead-shared', folder: 'Skincare · Lagos', name: 'Apex Skincare', city: 'Lagos', website: 'https://www.apexskincare.com', industry: 'Skincare', threads: [] },
+    // 4. Previously contacted via Gmail thread (should be excluded/skipped)
+    { id: 'l-contacted', folder: 'Skincare · Lagos', name: 'Nectar Beauty', city: 'Lagos', website: 'https://nectarbeauty.ng', industry: 'Skincare', threads: [{ id: 'th-1' }] },
+    // 5. Bounced classification (should be excluded/skipped)
+    { id: 'l-bounced', folder: 'Skincare · Lagos', name: 'Old Derma', city: 'Lagos', website: 'https://oldderma.ng', industry: 'Skincare', classification: 'bounced', threads: [] },
+    // 6. Matched exclude term (should be excluded/skipped)
+    { id: 'l-dir', folder: 'Skincare · Lagos', name: 'Lagos Skincare Directory', city: 'Lagos', website: 'https://skincaredir.ng', industry: 'Skincare', threads: [] },
+    // 7. Lead in a different folder (should be ignored)
+    { id: 'l-other', folder: 'Dentists · Abuja', name: 'Smile Care', city: 'Abuja', website: 'https://smilecare.ng', industry: 'Dentists', threads: [] }
+  ];
+
+  const config = normalizeResearchConfig({ dailyLimit: 10, defaultExcludeTerms: 'directory, wikipedia' });
+  const preview = previewFolderResearch({
+    leads: savedLeads,
+    folderName: 'Skincare · Lagos',
+    existingJobs: [existingSharedJob],
+    registry: {},
+    config,
+    runsToday: 4
+  });
+
+  assert.equal(preview.totalInFolder, 6);
+  assert.equal(preview.duplicateInFolderCount, 1);
+  assert.equal(preview.willQueueCount, 1);
+  assert.equal(preview.alreadyInResearchCount, 1);
+  assert.equal(preview.alreadyInResearch[0].fingerprint, existingSharedJob.fingerprint);
+  assert.equal(preview.excludedOrContactedCount, 3);
+  assert.equal(preview.breakdown.previouslyContacted, 1);
+  assert.equal(preview.breakdown.suppressedOrBounced, 1);
+  assert.equal(preview.breakdown.excludedByTerms, 1);
+
+  // Build snapshot batch and verify adding a new lead to the folder later leaves the batch snapshot untouched
+  const fpQueued = preview.willQueue[0].fingerprint;
+  const fpSent = 'b'.repeat(64);
+  const fpFailed = 'c'.repeat(64);
+  const snapshotBatch = normalizeResearchBatches([{
+    id: 'batch-skincare-1',
+    folderName: 'Skincare · Lagos',
+    mode: 'standard',
+    status: 'active',
+    items: [
+      { fingerprint: fpQueued, leadId: 'l-1', name: 'Velvet Glow', intakeState: 'queued' },
+      { fingerprint: existingSharedJob.fingerprint, leadId: 'lead-shared', name: 'Apex Skincare', intakeState: 'linked' },
+      { fingerprint: fpSent, leadId: 'l-sent', name: 'Sent Brand', intakeState: 'queued' },
+      { fingerprint: fpFailed, leadId: 'l-fail', name: 'Down Site', intakeState: 'queued' },
+      ...preview.excluded.map(e => ({ fingerprint: e.fingerprint, leadId: e.leadId, name: e.business.name, intakeState: 'skipped', skipReason: e.reason }))
+    ]
+  }]);
+
+  // Simulate live jobs: 1 collecting evidence, 1 ready (unsent), 1 sent, 1 failed
+  const liveJobs = [
+    { fingerprint: fpQueued, stage: 'evidence' },
+    { fingerprint: existingSharedJob.fingerprint, stage: 'ready' },
+    { fingerprint: fpSent, stage: 'sent' },
+    { fingerprint: fpFailed, stage: 'failed' },
+    // Unrelated job added later should NOT inflate snapshot batch counts!
+    { fingerprint: 'd'.repeat(64), stage: 'ready' }
+  ];
+
+  const [rollup] = computeFolderBatchRollups(snapshotBatch, liveJobs);
+  assert.equal(rollup.counts.businessesQueued, 4);
+  assert.equal(rollup.counts.inProgress, 1);
+  assert.equal(rollup.counts.readyToReview, 1);
+  assert.equal(rollup.counts.sent, 1);
+  // Research complete = readyToReview (1) + sent (1) = 2, strictly separate from sent (1)!
+  assert.equal(rollup.counts.researchComplete, 2);
+  assert.notEqual(rollup.counts.researchComplete, rollup.counts.sent);
+  assert.equal(rollup.counts.failed, 1);
+  assert.equal(rollup.counts.skipped, 3);
+});
+
+test('Daily capacity forecast, batch pause parking, and configurable retry controls work accurately', async () => {
+  assert.equal(JOBS_PER_CRON_INVOCATION, 4);
+
+  const fpActive1 = '1'.repeat(64);
+  const fpActive2 = '2'.repeat(64);
+  const fpPausedOnly = '3'.repeat(64);
+  const fpSharedActive = '4'.repeat(64);
+
+  const batches = normalizeResearchBatches([
+    {
+      id: 'b-paused',
+      folderName: 'Paused Folder',
+      status: 'paused',
+      items: [
+        { fingerprint: fpPausedOnly, name: 'Paused Co', intakeState: 'queued' },
+        { fingerprint: fpSharedActive, name: 'Shared Co', intakeState: 'queued' }
+      ]
+    },
+    {
+      id: 'b-active',
+      folderName: 'Active Folder',
+      status: 'active',
+      items: [
+        { fingerprint: fpSharedActive, name: 'Shared Co', intakeState: 'linked' },
+        { fingerprint: fpActive1, name: 'Active 1', intakeState: 'queued' },
+        { fingerprint: fpActive2, name: 'Active 2', intakeState: 'queued' }
+      ]
+    }
+  ]);
+
+  assert.equal(isJobPausedByBatches(fpPausedOnly, batches), true);
+  assert.equal(isJobPausedByBatches(fpSharedActive, batches), false, 'Shared job in an active batch should remain eligible');
+
+  // Capacity drain forecast: 25 unpaused queued jobs + 1 paused job, dailyLimit=10, runsToday=6 -> 4 today + 10 day 2 + 10 day 3 + 1 day 4 = 4 scheduled days
+  const manyJobs = [
+    { fingerprint: fpPausedOnly, stage: 'queued', research_mode: 'standard' },
+    ...Array.from({ length: 25 }, (_, idx) => ({
+      fingerprint: String(idx + 10).padStart(64, 'a'),
+      stage: 'queued',
+      research_mode: idx < 5 ? 'deep' : 'standard'
+    }))
+  ];
+  const forecast = computeResearchCapacityForecast({
+    jobs: manyJobs,
+    config: { dailyLimit: 10, runTime: '09:00', timeZone: 'UTC', paused: false },
+    runsToday: 6,
+    batches,
+    nowMs: Date.parse('2026-12-07T12:00:00Z')
+  });
+  assert.equal(forecast.unpausedActiveJobs, 25);
+  assert.equal(forecast.pausedActiveJobs, 1);
+  assert.equal(forecast.remainingToday, 4);
+  assert.equal(forecast.estimatedScheduledDays, 4);
+  assert.equal(forecast.deepActiveJobs, 5);
+  // 20 standard * 1 pass + 5 deep * 2 passes = 30 passes -> ceil(30 / 4) = 8 worker ticks
+  assert.equal(forecast.remainingWorkerPasses, 30);
+  assert.equal(forecast.estimatedWorkerTicks, 8);
+
+  // Worker parks exclusively paused-batch job with PAUSED_BATCH_SENTINEL_ISO without running crawl
+  let parkedJob = {
+    user_id: 'u-cap',
+    fingerprint: fpPausedOnly,
+    stage: 'queued',
+    business: { name: 'Paused Co', website: 'https://paused.example' },
+    attempts: 0
+  };
+  let crawledPaused = false;
+  const pauseRes = await runResearchJob(parkedJob, {
+    discoveryRowsFn: async (_t, _f, method, patch) => {
+      if (method === 'PATCH') parkedJob = { ...parkedJob, ...patch };
+      return [parkedJob];
+    },
+    preloadedAccount: { id: 'u-cap', email: 'u@example.com' },
+    preloadedWorkspace: { settings: { senderService: 'SEO', researchBatches: batches }, leads: [] },
+    collectEvidenceFn: async () => { crawledPaused = true; return { sources: [], contacts: [] }; }
+  });
+  assert.equal(pauseRes.outcome, 'skipped');
+  assert.equal(pauseRes.paused, true);
+  assert.equal(crawledPaused, false);
+  assert.equal(parkedJob.next_run_at, PAUSED_BATCH_SENTINEL_ISO);
+
+  // Configurable maxRetries=2 and retryBackoffMinutes=30 fails on 2nd failure
+  let failingJob = {
+    user_id: 'u-cap',
+    fingerprint: fpActive1,
+    stage: 'queued',
+    business: { name: 'Flaky Site', website: 'https://flaky.example' },
+    attempts: 1
+  };
+  const beforeFail = Date.now();
+  const failRes = await runResearchJob(failingJob, {
+    discoveryRowsFn: async (_t, _f, method, patch) => {
+      if (method === 'PATCH') failingJob = { ...failingJob, ...patch };
+      return [failingJob];
+    },
+    preloadedAccount: { id: 'u-cap', email: 'u@example.com' },
+    preloadedWorkspace: {
+      settings: { senderService: 'SEO', researchConfig: { maxRetries: 2, retryBackoffMinutes: 30 } },
+      leads: []
+    },
+    collectEvidenceFn: async () => { throw new Error('Connection reset'); }
+  });
+  assert.equal(failRes.outcome, 'failed');
+  assert.equal(failRes.stage, 'failed');
+  assert.equal(failingJob.attempts, 2);
+  assert.ok(Date.parse(failingJob.next_run_at) >= beforeFail + 2 * 30 * 60000 - 2000);
+});
+
+test('Multi-run Deep Research collects evidence across 2 worker runs, attributes pitch sources, enforces contact settings, and classifies Needs Attention reasons', async () => {
+  let deepJob = {
+    user_id: 'u-deep',
+    fingerprint: 'f'.repeat(64),
+    research_mode: 'deep',
+    stage: 'queued',
+    business: { name: 'Lumina Aesthetics', city: 'Austin', website: 'https://lumina.example', _researchMode: 'deep' },
+    evidence: null,
+    dossier: null,
+    attempts: 0
+  };
+
+  const passCalls = [];
+  const mockRowsFn = async (_t, _f, method, patch) => {
+    if (method === 'PATCH') deepJob = { ...deepJob, ...patch };
+    return [deepJob];
+  };
+  const mockDeepCollect = async (_biz, _sig, opts = {}) => {
+    passCalls.push(opts.pass);
+    if (opts.pass === 1) {
+      return {
+        mode: 'deep',
+        pass: 1,
+        targetPasses: 2,
+        pagesScanned: 5,
+        sources: [
+          { url: 'https://lumina.example/services', title: 'Services', content: 'We offer laser facials and medical skincare consultations in Austin.', kind: 'website', pass: 1 }
+        ],
+        contacts: [{ email: 'info@lumina.example', url: 'https://lumina.example/contact', mxValid: true, isGeneric: true }],
+        candidateContacts: [{ email: 'info@lumina.example', url: 'https://lumina.example/contact', mxValid: true, isGeneric: true }],
+        webSearchAvailable: false
+      };
+    }
+    return {
+      mode: 'deep',
+      pass: 2,
+      targetPasses: 2,
+      pagesScanned: 7,
+      sources: [
+        ...(opts.priorEvidence?.sources || []),
+        { url: 'https://austinnews.example/lumina-expansion', title: 'Lumina Expands', content: 'Lumina Aesthetics opened a second clinic downtown without online booking.', kind: 'news', pass: 2 }
+      ],
+      contacts: [
+        { email: 'founder@lumina.example', url: 'https://lumina.example/about', mxValid: true, isGeneric: false },
+        ...(opts.priorEvidence?.contacts || [])
+      ],
+      candidateContacts: [
+        { email: 'founder@lumina.example', url: 'https://lumina.example/about', mxValid: true, isGeneric: false },
+        { email: 'info@lumina.example', url: 'https://lumina.example/contact', mxValid: true, isGeneric: true }
+      ],
+      webSearchAvailable: true
+    };
+  };
+
+  const mockDraft = async (_biz, evidence, settings) => validateResearchDraft({
+    summary: 'Growing Austin aesthetics clinic expanding downtown.',
+    reason: 'Expanded to a second location while still lacking online booking.',
+    fit: 'fit',
+    subject: 'Online booking idea for Lumina Aesthetics',
+    body: 'Hi team, saw you opened a second clinic downtown without online booking and offer laser facials.',
+    findings: [
+      { source: 0, statement: 'Offers laser facials in Austin', quote: 'We offer laser facials and medical skincare consultations' },
+      { source: 1, statement: 'Second clinic lacks online booking', quote: 'opened a second clinic downtown without online booking' }
+    ]
+  }, evidence, settings.researchConfig);
+
+  // Worker Run #1: Executes Pass 1 (website crawl) and checkpoints/defers for Pass 2
+  const run1 = await runResearchJob(deepJob, {
+    deadline: Date.now() + CRON_SAFE_BUDGET_MS,
+    discoveryRowsFn: mockRowsFn,
+    preloadedAccount: { id: 'u-deep', email: 'u@example.com' },
+    preloadedWorkspace: { settings: { senderName: 'Ayoola', senderService: 'Booking Funnels', researchConfig: { requireMxValid: true, allowGenericEmails: false } }, leads: [] },
+    collectEvidenceFn: mockDeepCollect,
+    draftOutreachFn: mockDraft
+  });
+  assert.equal(run1.outcome, 'deferred');
+  assert.equal(run1.stage, 'evidence');
+  assert.deepEqual(passCalls, [1]);
+  assert.equal(deepJob.evidence.pass, 1);
+
+  // Worker Run #2: Executes Pass 2 (external web/news) + Synthesis -> completes as 'ready' with pitchSources & diagnostics!
+  const run2 = await runResearchJob(deepJob, {
+    deadline: Date.now() + CRON_SAFE_BUDGET_MS,
+    discoveryRowsFn: mockRowsFn,
+    preloadedAccount: { id: 'u-deep', email: 'u@example.com' },
+    preloadedWorkspace: { settings: { senderName: 'Ayoola', senderService: 'Booking Funnels', researchConfig: { requireMxValid: true, allowGenericEmails: false } }, leads: [] },
+    collectEvidenceFn: mockDeepCollect,
+    draftOutreachFn: mockDraft
+  });
+  assert.equal(run2.outcome, 'completed');
+  assert.equal(run2.stage, 'ready');
+  assert.deepEqual(passCalls, [1, 2]);
+  assert.equal(deepJob.dossier.contact.email, 'founder@lumina.example');
+  assert.equal(deepJob.dossier.pitchSources.length, 2);
+  assert.equal(deepJob.dossier.diagnostics.passesCompleted, 2);
+  assert.equal(deepJob.dossier.diagnostics.externalSourcesCount, 1);
+
+  // Verify contact quality gates & Needs Attention triage categories:
+  // 1) Generic inbox held when allowGenericEmails=false and no named contact exists -> preserves suggestedDraft!
+  const heldGenericDossier = validateResearchDraft({
+    summary: 'Clinic summary',
+    reason: 'Good fit',
+    fit: 'fit',
+    subject: 'Idea for Clinic',
+    body: 'Hi team, noticed we offer laser facials and medical skincare consultations.',
+    findings: [{ source: 0, statement: 'Laser facials', quote: 'We offer laser facials and medical skincare consultations' }]
+  }, {
+    mode: 'deep',
+    pass: 2,
+    sources: deepJob.evidence.sources,
+    contacts: [{ email: 'info@lumina.example', url: 'https://lumina.example/contact', mxValid: true, isGeneric: true }]
+  }, { allowGenericEmails: false });
+
+  assert.equal(heldGenericDossier.outreach, null);
+  assert.equal(heldGenericDossier.suggestedDraft.subject, 'Idea for Clinic');
+  assert.equal(heldGenericDossier.diagnostics.contactStatus, 'generic_held');
+
+  const attGeneric = classifyResearchAttention(
+    { stage: 'review', business: deepJob.business, dossier: heldGenericDossier },
+    { senderService: 'Booking Funnels' },
+    []
+  );
+  assert.equal(attGeneric.category, 'unverified_contact');
+  assert.equal(attGeneric.hasDraftText, true);
+
+  // 2) Missing sender offer classification
+  const attMissingOffer = classifyResearchAttention(
+    { stage: 'review', business: deepJob.business, dossier: { reason: 'Set your service or offer in Settings, then retry.' } },
+    { senderService: '' },
+    []
+  );
+  assert.equal(attMissingOffer.category, 'missing_offer');
+
+  // 3) Exhausted worker retries classification
+  const attFailed = classifyResearchAttention(
+    { stage: 'failed', attempts: 3, last_error: 'Timeout', business: deepJob.business },
+    { senderService: 'SEO' },
+    []
+  );
+  assert.equal(attFailed.category, 'worker_failed');
+});
+
+test('Google Query Generation: dynamic industry/location expansion, operators, deduplication, provider routing, and yield learning', () => {
+  // 1. Dynamic industry expansion (including arbitrary niche)
+  const beautyConcepts = expandIndustryConcepts('Beauty and Skincare');
+  assert.ok(beautyConcepts.some(c => /skincare/i.test(c)));
+  assert.ok(beautyConcepts.some(c => /cosmetics/i.test(c)));
+  const customNiche = expandIndustryConcepts('Solar Battery Recycling');
+  assert.ok(customNiche.length >= 3);
+
+  // 2. Country + State location expansion
+  const loc = expandLocationContext({ country: 'United States', state: 'California' });
+  assert.equal(loc.primaryLocation, 'California, United States');
+  assert.ok(loc.metroCities.includes('Los Angeles'));
+  assert.ok(loc.metroCities.includes('San Francisco'));
+
+  // 3. Operator-rich deduplicated Google queries
+  const queries = generateDiscoveryQueries({
+    industry: 'Beauty and Skincare',
+    country: 'United States',
+    state: 'California',
+    maxQueries: 24
+  });
+  assert.ok(queries.length >= 16);
+  const uniqueStrings = new Set(queries.map(q => q.query.toLowerCase()));
+  assert.equal(uniqueStrings.size, queries.length, 'Should eliminate duplicate queries');
+  const allText = queries.map(q => q.query).join('\n');
+  assert.match(allText, /site:/i, 'Should include site: operator');
+  assert.match(allText, /inurl:/i, 'Should include inurl: operator');
+  assert.match(allText, /intitle:/i, 'Should include intitle: operator');
+  assert.match(allText, /intext:/i, 'Should include intext: operator');
+  assert.match(allText, /"[^"]+"/, 'Should include exact phrase quotes');
+  assert.match(allText, /\bOR\b/, 'Should include OR operator');
+  assert.match(allText, /-jobs/, 'Should include negative operators');
+
+  // 4. Provider-specific query translation (preserves Google operators; cleanly translates for Tavily & Bing)
+  const sampleQ = 'site:beehiiv.com "Beauty and Skincare" "California" inurl:newsletter -jobs -pinterest';
+  const gTr = translateQueryForProvider(sampleQ, 'google_serper');
+  assert.equal(gTr.q, sampleQ, 'Google/Serper must preserve all operators intact');
+  const tTr = translateQueryForProvider(sampleQ, 'tavily');
+  assert.deepEqual(tTr.includeDomains, ['beehiiv.com']);
+  assert.ok(!tTr.q.includes('site:'), 'Tavily query must extract site: into includeDomains');
+  const bTr = translateQueryForProvider('intext:"email" site:myshopify.com skincare -jobs', 'bing');
+  assert.ok(bTr.q.includes('site:myshopify.com') && bTr.q.includes('-jobs') && !bTr.q.includes('intext:'));
+
+  // 5. QueryYieldLearner only boosts verified outcomes
+  const learner = new QueryYieldLearner();
+  learner.recordOutcome({ platformId: 'beehiiv', discoveredCount: 5, verifiedCount: 4 });
+  learner.recordOutcome({ platformId: 'carrd', discoveredCount: 5, verifiedCount: 0 });
+  learner.recordOutcome({ platformId: 'carrd', discoveredCount: 4, verifiedCount: 0 });
+  learner.recordOutcome({ platformId: 'carrd', discoveredCount: 3, verifiedCount: 0 });
+  const scores = learner.getYieldScores();
+  assert.ok(scores.beehiiv > 0);
+  assert.ok(scores.carrd < 0);
+});
+
+test('Platform Detection: verifies all 13+ core platforms across ecommerce, newsletter, email CRM, and funnel builders and rejects text-only mentions', () => {
+  assert.ok(PLATFORM_REGISTRY.length >= 26, 'Registry should cover all 26 platforms');
+
+  const cases = [
+    ['shopify', 'https://glowskin.com', '<script src="https://cdn.shopify.com/s/files/1/app.js"></script><script>Shopify.shop="glow.myshopify.com";</script>'],
+    ['woocommerce', 'https://botanics.com', '<link href="/wp-content/plugins/woocommerce/assets/css/wc.css"><body class="woocommerce-page">'],
+    ['beehiiv', 'https://dailyglow.com', '<script src="https://embeds.beehiiv.com/embed.js"></script><img src="https://media.beehiiv.com/logo.png">'],
+    ['substack', 'https://skincaredigest.com', '<meta content="Substack"><script src="https://substackcdn.com/bundle/app.js"></script>'],
+    ['kit', 'https://coachjen.com', '<form action="https://app.convertkit.com/forms/12345/subscriptions" class="formkit-form"></form>'],
+    ['mailchimp', 'https://radiantbeauty.com', '<form action="https://brand.us12.list-manage.com/subscribe/post" id="mc-embedded-subscribe-form"><input type="email"></form>'],
+    ['mailerlite', 'https://purebotanicals.com', '<script src="https://assets.mailerlite.com/js/universal.js"></script><div class="ml-embedded"></div>'],
+    ['ghost', 'https://beautyjournal.org', '<meta name="generator" content="Ghost 5.82"><script src="https://cdn.jsdelivr.net/ghost/portal.min.js"></script>'],
+    ['systeme_io', 'https://funnels.beautycoach.com', '<script src="https://d1yei2z3i6k35z.cloudfront.net/app.js"></script><form action="https://systeme.io/embedded/123"></form>'],
+    ['getresponse', 'https://offers.glamstudio.com', '<form action="https://app.getresponse.com/add_subscriber.html"><input type="email"></form><script src="https://ga.getresponse.com/script/ga.js"></script>'],
+    ['brevo', 'https://velvetcosmetics.com', '<form action="https://sibforms.com/serve/abc" class="sib-form-container"></form><script src="https://sibautomation.com/sa.js"></script>'],
+    ['activecampaign', 'https://acbeauty.com', '<form action="https://acbeauty.activehosted.com/proc.php"></form><script src="https://trackcmp.net/t_prism.js"></script>'],
+    ['klaviyo', 'https://luxeskin.com', '<script src="https://static.klaviyo.com/onsite/js/klaviyo.js"></script><script>_learnq.push(["track"]);</script>']
+  ];
+
+  for (const [expectedId, url, html] of cases) {
+    const res = inspectHtmlForPlatforms(html, url);
+    const match = res.detectedPlatforms.find(p => p.id === expectedId);
+    assert.ok(match, `Expected to detect platform "${expectedId}" on ${url}`);
+    assert.ok(match.confidence >= 75, `Expected confidence >= 75 for "${expectedId}", got ${match.confidence}`);
+    assert.ok(match.evidence.length >= 1);
+  }
+
+  // Mere text mention must NOT be classified as verified platform usage!
+  const textMentionOnly = inspectHtmlForPlatforms('<p>We wrote a blog post comparing Shopify, Mailchimp, and Klaviyo.</p>', 'https://techblog.example');
+  assert.equal(textMentionOnly.detectedPlatforms.length, 0, 'Text-only mentions must stay below confidence threshold 50');
+});
+
+test('Website Inspection, Custom Domains, Multi-Platform Stack, Page Classification, Business Extraction & Deduplication', async () => {
+  // Multi-platform custom domain: Shopify ecommerce + Klaviyo tracking + Mailchimp embedded form + JSON-LD business info
+  const multiHtml = `<!doctype html><html><head>
+    <title>Solstice Skincare | Organic Beauty in Los Angeles</title>
+    <link rel="canonical" href="https://solsticeskincare.com/">
+    <meta name="description" content="Organic skincare products crafted in California.">
+    <script type="application/ld+json">{"@type":"Organization","name":"Solstice Skincare","telephone":"+1-310-555-0199","email":"hello@solsticeskincare.com","address":{"addressLocality":"Los Angeles","addressRegion":"California","addressCountry":"United States"}}</script>
+    <script src="https://cdn.shopify.com/s/files/1/theme.js"></script>
+    <script src="https://static.klaviyo.com/onsite/js/klaviyo.js"></script>
+  </head><body>
+    <script>Shopify.shop="solstice-ca.myshopify.com"; _learnq.push(["track"]);</script>
+    <a href="/contact">Contact Us</a>
+    <a href="/about">About</a>
+    <a href="/lp/glow-offer">Special Offer</a>
+    <a href="/newsletter">Join Newsletter</a>
+    <a href="https://instagram.com/solsticeskincare">IG</a>
+    <form action="https://solstice.us14.list-manage.com/subscribe/post"><input type="email" name="EMAIL"><button>Subscribe to our newsletter</button></form>
+  </body></html>`;
+
+  const inspection = await inspectBusinessWebsite('https://solsticeskincare.com/', {
+    industry: 'Beauty and Skincare',
+    searchLocation: { country: 'United States', state: 'California' },
+    forceRefresh: true,
+    checkCname: false,
+    fetchPageFn: async () => ({
+      url: 'https://solsticeskincare.com/',
+      status: 200,
+      ttfbMs: 120,
+      headers: { 'content-type': 'text/html; charset=utf-8', 'x-shopid': '99123' },
+      html: multiHtml,
+      redirectChain: ['https://solsticeskincare.com/']
+    })
+  });
+
+  assert.equal(inspection.name, 'Solstice Skincare');
+  assert.equal(inspection.email, 'hello@solsticeskincare.com');
+  assert.equal(inspection.phone, '+1-310-555-0199');
+  assert.equal(inspection.instagram, 'https://instagram.com/solsticeskincare');
+  assert.equal(inspection.ecommercePlatform, 'Shopify');
+  assert.ok(inspection.detectedPlatforms.some(p => p.id === 'shopify' && p.usageRole === 'hosted_website' && p.isCustomDomain === true));
+  assert.ok(inspection.detectedPlatforms.some(p => p.id === 'mailchimp' && p.usageRole === 'embedded_form'));
+  assert.ok(inspection.detectedPlatforms.some(p => p.id === 'klaviyo'));
+  assert.ok(inspection.pageTypes.includes('ecommerce_store'));
+  assert.ok(inspection.pageTypes.includes('email_subscription_form'));
+  assert.ok(inspection.detectedLandingPages.some(u => u.includes('/lp/glow-offer')));
+  assert.ok(inspection.detectedNewsletterPages.some(u => u.includes('/newsletter')));
+  assert.equal(inspection.locationConfidence, 90);
+  assert.ok(inspection.relevance.score >= 80);
+
+  // Multi-page deduplication: different pages of same brand merge under ONE record; shared platform hosts NEVER collide!
+  const k1 = normalizeBusinessDedupeKey({ website: 'https://solsticeskincare.com/' });
+  const k2 = normalizeBusinessDedupeKey({ website: 'https://www.solsticeskincare.com/lp/glow-offer' });
+  assert.equal(k1, k2, 'Different landing pages on same company domain should share dedupe key');
+  const merged = mergeBusinessRecords(
+    { name: 'Solstice Skincare', website: 'https://solsticeskincare.com/', detectedPlatforms: [{ id: 'shopify', name: 'Shopify', confidence: 95 }] },
+    { name: 'Glow Offer', website: 'https://solsticeskincare.com/lp/glow-offer', detectedPlatforms: [{ id: 'unbounce', name: 'Unbounce', confidence: 85 }], pageTypes: ['sales_landing_page'] }
+  );
+  assert.equal(merged.detectedPlatforms.length, 2);
+  assert.ok(merged.discoveredPages.some(p => p.url.includes('/lp/glow-offer')));
+
+  const sharedA = normalizeBusinessDedupeKey({ website: 'https://mailchi.mp/brand-a/signup' });
+  const sharedB = normalizeBusinessDedupeKey({ website: 'https://mailchi.mp/brand-b/signup' });
+  assert.notEqual(sharedA, sharedB, 'Unrelated businesses on mailchi.mp must NEVER merge');
+  const subA = normalizeBusinessDedupeKey({ website: 'https://alpha.beehiiv.com' });
+  const subB = normalizeBusinessDedupeKey({ website: 'https://beta.beehiiv.com' });
+  assert.notEqual(subA, subB, 'Unrelated beehiiv subdomains must NEVER merge');
+});
+
+test('Security: rejects private IPv4, IPv6, IPv4-mapped IPv6, unsupported protocols, redirect SSRF, DNS rebinding, and oversized responses', async () => {
+  // 1. Private & reserved IPv4/IPv6/IPv4-mapped IPv6
+  for (const badIp of ['127.0.0.1', '10.0.0.5', '172.16.0.1', '192.168.1.10', '169.254.169.254', '100.64.0.1', '224.0.0.1', '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254', '::ffff:7f00:1']) {
+    assert.equal(isPrivateAddress(badIp), true, `Expected ${badIp} to be rejected as private/reserved`);
+  }
+  assert.equal(isPrivateAddress('93.184.216.34'), false);
+  assert.equal(isPrivateAddress('2606:2800:220:1:248:1893:25c8:1946'), false);
+
+  // 2. Unsupported protocols & localhost
+  await assert.rejects(() => assertSafePublicUrl('file:///etc/passwd'), /public http or https/i);
+  await assert.rejects(() => assertSafePublicUrl('ftp://example.com/file'), /public http or https/i);
+  await assert.rejects(() => assertSafePublicUrl('http://localhost:8080/admin'), /public http or https/i);
+  await assert.rejects(() => assertSafePublicUrl('http://169.254.169.254/latest/meta-data/'), /Private network addresses/i);
+
+  // 3. DNS rebinding & redirect-based SSRF protection
+  await assert.rejects(() => safeFetchPublicPage('https://public-site.example/', {
+    checkRobots: false,
+    lookupFn: async host => host === 'public-site.example'
+      ? [{ address: '93.184.216.34' }]
+      : [{ address: '127.0.0.1' }],
+    fetchFn: async () => ({
+      status: 302,
+      headers: new Headers({ location: 'http://internal-rebind.example/secret' }),
+      body: { cancel: async () => {} }
+    })
+  }), /could not be verified as a public host/i);
+
+  // 4. Oversized response rejection (HTTP 413)
+  await assert.rejects(() => safeFetchPublicPage('https://huge-site.example/', {
+    checkRobots: false,
+    maxBytes: 2048,
+    lookupFn: async () => [{ address: '93.184.216.34' }],
+    fetchFn: async () => ({
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html', 'content-length': '9999999' }),
+      body: { cancel: async () => {} }
+    })
+  }), /exceeded maximum allowed size/i);
+});

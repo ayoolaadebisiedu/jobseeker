@@ -1,0 +1,9 @@
+.env
+.google-oauth.json
+client_secret*.json
+.jobhunta-data.json
+keep.txt
+node_modules/
+mapleedsscapper/
+keep.txt
+Job-Seeker-figma

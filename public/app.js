@@ -1,0 +1,10873 @@
+import { readBusinessCsv, writeBusinessCsv } from './csv.mjs';
+import { iconEl, iconSvg, planBadgeEl } from './icons.mjs';
+import { classifyRentedOrIntermediaryUrl } from './discovery.mjs';
+import {
+  extractSignatureDetails,
+  computeIntentSignals,
+  scoreLead,
+  SALES_SEQUENCES_CATALOG,
+  generateColdCallPlaybook,
+  STARTER_LEADGEN_TIPS
+} from './intelligence.mjs';
+import {
+  generateClientOutreach,
+  generateLeadSolutionPack,
+  buildSolutionPackHtml,
+  PERSONA_TOOL_MODULES,
+  PERSONA_CATALOG,
+  getPersonaConfig,
+  getMaxAddedToolsForTier,
+  getActivePersonaModules,
+  filterAuditFindingsForPersona
+} from './audit.mjs';
+
+const $ = selector => document.querySelector(selector);
+const dialog = $('#dialog');
+const pageSize = 20;
+
+const defaultTemplates = [
+  {
+    id: 'intro',
+    name: 'Initial Introduction',
+    desc: 'Introduce your service to a new local lead',
+    subject: 'Quick introduction to {{business_name}}',
+    body: 'Hi {{business_name}} team,\n\nI’m {{your_name}}. I help businesses with {{your_service}}. I came across your business in {{city}} and wanted to introduce myself.\n\nWould you be open to a short conversation about {{specific_opportunity}}?\n\nThanks,\n{{your_name}}'
+  },
+  {
+    id: 'followup',
+    name: 'Follow Up Email',
+    desc: 'Follow up with leads who have not replied',
+    subject: 'Re: Quick introduction to {{business_name}}',
+    body: 'Hi {{business_name}} team,\n\nI wanted to quickly follow up on my previous note in case it got buried. Would you be open to a brief chat this week about how I can help with {{your_service}}?\n\nBest regards,\n{{your_name}}'
+  },
+  {
+    id: 'value',
+    name: 'Partnership Proposal',
+    desc: 'Direct value pitch with niche opportunity',
+    subject: 'Idea for {{business_name}} in {{city}}',
+    body: 'Hi {{business_name}} team,\n\nWhile looking at {{industry}} businesses in {{city}}, I noticed {{business_name}} and put together a quick idea around {{specific_opportunity}}.\n\nI work on {{your_service}}—happy to share the details if it is useful to you.\n\nThanks,\n{{your_name}}'
+  }
+];
+
+const defaultResearchConfig = {
+  runTime: '11:00',
+  timeZone: 'Africa/Lagos',
+  dailyLimit: 20,
+  paused: false,
+  defaultMode: 'standard',
+  requireMxValid: false,
+  allowGenericEmails: true,
+  autoSkipContacted: true,
+  maxRetries: 3,
+  retryBackoffMinutes: 15,
+  defaultExcludeTerms: ''
+};
+const defaultAgentConfig = {
+  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxRetries: 3, pauseNewRuns: false
+};
+
+let currentUser = null;
+let leads = [];
+let settings = {
+  senderName: '',
+  senderService: '',
+  avatarUrl: '',
+  persona: 'web_dev',
+  addedTools: [],
+  autoEnrichDiscovery: false,
+  defaultFollowUpDays: 4,
+  researchConfig: { ...defaultResearchConfig },
+  agentConfig: { ...defaultAgentConfig },
+  researchBatches: [],
+  templates: defaultTemplates
+};
+
+function getResearchConfig() {
+  return {
+    ...defaultResearchConfig,
+    ...(settings?.researchConfig && typeof settings.researchConfig === 'object' ? settings.researchConfig : {})
+  };
+}
+
+const userLeadsKey = userId => `jobhunta.leads.v2.${userId}`;
+const userSettingsKey = userId => `jobhunta.settings.v2.${userId}`;
+const userDiscoveryKey = userId => `jobhunta.discovery.v1.${userId}`;
+
+function loadLocalUserCache(userId) {
+  if (!userId) return { cachedLeads: [], cachedSettings: {} };
+  try {
+    return {
+      cachedLeads: JSON.parse(localStorage.getItem(userLeadsKey(userId)) || '[]'),
+      cachedSettings: JSON.parse(localStorage.getItem(userSettingsKey(userId)) || '{}')
+    };
+  } catch {
+    return { cachedLeads: [], cachedSettings: {} };
+  }
+}
+
+let account = {};
+let results = [];
+let resultsPage = 1;
+let leadsPage = 1;
+let selectedLeadFolder = '';
+let activeSearchFolder = '';
+let autoPersistTimer = null;
+let discoveryPersistTimer = null;
+let activeBusinessId = null;
+let dossierTab = 'overview';
+let auditCategoryFilter = 'all';
+let auditOutreachTab = 'coldEmail';
+let settingsTab = 'integrations';
+let adminTab = 'overview';
+let adminChartMetric = 'searches';
+let adminOverviewData = null;
+let adminLoading = false;
+let adminUserQuery = '';
+let adminPlanFilter = '';
+let adminBillingFilter = '';
+let adminStatusFilter = '';
+let selectedInboxKey = null;
+let inboxFilter = 'all';
+let inboxSearchQuery = '';
+let mobileInboxView = 'list';
+let mobileContextOpen = false;
+let selectedBroadcastTplId = 'intro';
+let broadcastAudience = 'verified';
+let broadcastSending = false;
+let discoverMode = 'live';
+let b2bResults = [];
+let b2bTotalIndexed = 0;
+let b2bSelectedIds = new Set();
+let b2bLoading = false;
+let campaignView = 'sequences';
+let selectedSeqId = 'audit_call_closer';
+let searchGeneration = 0;
+let searchController = null;
+let streamActive = false;
+let currentScrapeStep = '';
+let refreshing = false;
+let enrichingAll = false;
+const messages = new Map();
+const inboxCopilotResults = new Map();
+const inboxCopilotDrafts = new Map();
+
+const statusNames = {
+  interested: 'Interested',
+  declined: 'Declined',
+  away: 'Out of office',
+  unsubscribe: 'Unsubscribed',
+  bounced: 'Bounced'
+};
+
+const TIER_CATALOG = [
+  {
+    key: 'basic',
+    label: 'Basic',
+    displayLabel: 'Basic (Free)',
+    price: 'Free',
+    level: 1,
+    tagline: 'Taste the product & land your first lead',
+    searches: '10',
+    leads: '50',
+    emails: '20',
+    dailySearchLimit: 10,
+    dailyResultLimit: 50,
+    dailyEmailLimit: 20,
+    maxSearchPages: 8,
+    maxBroadcastRecipients: 0,
+    features: [
+      '10 searches & 50 leads discovered / day',
+      'Search Depth: Pages 1–8 (Up to Rank #80)',
+      '20 outreach emails / day (1-to-1 Gmail)',
+      'Single-lead website combing & Audit Score preview',
+      'Baseline AI pitch template preview'
+    ]
+  },
+  {
+    key: 'silver',
+    label: 'Silver',
+    displayLabel: 'Silver (Starter)',
+    price: '$29/mo',
+    level: 2,
+    tagline: 'Solo freelancer essentials',
+    searches: '40',
+    leads: '300',
+    emails: '100',
+    dailySearchLimit: 40,
+    dailyResultLimit: 300,
+    dailyEmailLimit: 100,
+    maxSearchPages: 11,
+    maxBroadcastRecipients: 0,
+    features: [
+      '40 searches & 300 leads discovered / day',
+      'Search Depth: Pages 1–11 (Low-Rank up to #110)',
+      '100 outreach emails / day + File/Image Attachments',
+      'Bad Ranking & Bad Performance Filters + All Folders',
+      'Website Audit Bugs & SEO tabs + Editable 360° AI Pitch',
+      'Phase 1 Quick-Wins Solution Pack checklist'
+    ]
+  },
+  {
+    key: 'gold',
+    label: 'Gold',
+    displayLabel: 'Gold (Pro)',
+    price: '$79/mo',
+    level: 3,
+    tagline: 'Full diagnostic & campaign power',
+    searches: '150',
+    leads: '1,000',
+    emails: '400',
+    dailySearchLimit: 150,
+    dailyResultLimit: 1000,
+    dailyEmailLimit: 400,
+    dailyAdvancedSearchLimit: 1,
+    maxSearchPages: 15,
+    maxBroadcastRecipients: 50,
+    features: [
+      '150 searches & 1,000 leads discovered / day',
+      'Search Depth: Pages 1–15 + Weak-SEO Dorks',
+      '400 outreach emails / day + Broadcast (50/run)',
+      '1/day Multi-Engine Store, Email-Platform & Reddit Lead Search',
+      'Full 4-Layer Audit + Custom AI Prompt Refinement',
+      'Full 4-Phase Solution Pack, ROI Matrix & CSV Import/Export'
+    ]
+  },
+  {
+    key: 'premium',
+    label: 'Premium',
+    displayLabel: 'Premium (Agency)',
+    price: '$199/mo',
+    level: 4,
+    tagline: 'Regional scale & client closing',
+    searches: '500',
+    leads: '4,000',
+    emails: '2,000',
+    dailySearchLimit: 500,
+    dailyResultLimit: 4000,
+    dailyEmailLimit: 2000,
+    dailyAdvancedSearchLimit: null,
+    maxSearchPages: 19,
+    maxBroadcastRecipients: 250,
+    features: [
+      '500 searches & 4,000 leads discovered / day',
+      'Search Depth: Pages 1–19 Ultra-Low Rank Discovery',
+      '2,000 outreach emails / day + Broadcast (250/run)',
+      'Unlimited Multi-Engine Store, Email-Stack & Reddit Discovery',
+      'State-Wide Multi-City Scraping + Auto-Comb Enrichment',
+      'Downloadable .html Solution Pack & 1-Click Inbox Insert'
+    ]
+  },
+  {
+    key: 'diamond',
+    label: 'Diamond',
+    displayLabel: 'Diamond',
+    price: '$499/mo',
+    level: 5,
+    tagline: 'Unrestricted enterprise scale',
+    searches: 'Unlimited',
+    leads: 'Unlimited',
+    emails: 'Unlimited',
+    dailySearchLimit: null,
+    dailyResultLimit: null,
+    dailyEmailLimit: null,
+    dailyAdvancedSearchLimit: null,
+    maxSearchPages: 25,
+    maxBroadcastRecipients: null,
+    features: [
+      'Unlimited searches & leads discovered / day',
+      'Deepest Full Page Sweep: Pages 1–25+ & Suburb/300-Node OSM',
+      'Unlimited outreach emails & Broadcast batch size',
+      'Unlimited Multi-Engine, Email-Platform & Reddit Lead Mining',
+      'Full 4-Layer Audit, Custom AI Prompts & Bulk Combing',
+      'White-Label Downloadable Client Solution Packs'
+    ]
+  }
+];
+
+const TIER_KEY_ALIASES = { free: 'basic', starter: 'silver', pro: 'gold', agency: 'premium' };
+
+function getDynamicTierList() {
+  if (!Array.isArray(account?.tiers) || !account.tiers.length) return TIER_CATALOG;
+  return TIER_CATALOG.map(base => {
+    const srv = account.tiers.find(x => x.key === base.key);
+    if (!srv) return base;
+    return {
+      ...base,
+      price: srv.price || base.price,
+      monthlyUsd: srv.monthlyUsd,
+      dailySearchLimit: srv.dailySearchLimit !== undefined ? srv.dailySearchLimit : base.dailySearchLimit,
+      dailyResultLimit: srv.dailyResultLimit !== undefined ? srv.dailyResultLimit : base.dailyResultLimit,
+      dailyEmailLimit: srv.dailyEmailLimit !== undefined ? srv.dailyEmailLimit : base.dailyEmailLimit,
+      maxSearchPages: srv.maxSearchPages || base.maxSearchPages,
+      searches: srv.dailySearchLimit === null ? 'Unlimited' : String(srv.dailySearchLimit ?? base.searches),
+      leads: srv.dailyResultLimit === null ? 'Unlimited' : Number(srv.dailyResultLimit ?? 50).toLocaleString(),
+      emails: srv.dailyEmailLimit === null ? 'Unlimited' : Number(srv.dailyEmailLimit ?? 20).toLocaleString()
+    };
+  });
+}
+
+function getActiveTier() {
+  const list = getDynamicTierList();
+  const normEmail = String(currentUser?.email || '').trim().toLowerCase();
+  if (normEmail === 'admin@jobhunta.com' || normEmail === 'philipibitade@gmail.com') {
+    return list[4] || TIER_CATALOG[4];
+  }
+  const raw = String(currentUser?.usage?.tier || currentUser?.tier || 'basic').trim().toLowerCase();
+  const key = TIER_KEY_ALIASES[raw] || raw;
+  return list.find(t => t.key === key) || list[0];
+}
+
+function getUserTierLevel() {
+  return getActiveTier().level;
+}
+
+function buildCheckoutHref(tierKey) {
+  const rawUrl = account?.billing?.checkoutUrls?.[tierKey] || '';
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return '';
+  try {
+    const u = new URL(rawUrl);
+    if (currentUser?.email && !u.searchParams.has('prefilled_email')) {
+      u.searchParams.set('prefilled_email', currentUser.email);
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+function showUpgradeModal(reqTierOrLevel, featureTitle, description = '') {
+  const list = getDynamicTierList();
+  const reqTier = typeof reqTierOrLevel === 'number'
+    ? (list.find(t => t.level === reqTierOrLevel) || list[1])
+    : (list.find(t => t.key === reqTierOrLevel?.key) || reqTierOrLevel || list[1]);
+  const curTier = getActiveTier();
+  api('/api/billing/intent', { targetTier: reqTier.key, featureTitle }).catch(() => {});
+
+  const box = create('div', '', 'stack');
+  const badgeRow = create('div', '', 'actions');
+  const curPill = create('span', `Current: ${curTier.displayLabel}`, 'pill neutral');
+  const reqPill = create('span', '', 'pill');
+  reqPill.append(planBadgeEl(reqTier.key, 24), document.createTextNode(`Unlocks on ${reqTier.displayLabel} (${reqTier.price})`));
+  badgeRow.append(curPill, reqPill);
+
+  const descP = create('p', description || `"${featureTitle}" is available on the ${reqTier.displayLabel} plan and higher.`);
+  descP.style.margin = '0';
+
+  const card = create('div', '', 'surface card-pad stack');
+  card.style.background = '#f3faf7';
+  card.append(create('strong', `${reqTier.displayLabel} Plan Highlights (${reqTier.price}):`));
+  const ul = create('ul', '', 'tier-features');
+  for (const f of reqTier.features || []) {
+    const li = create('li');
+    li.append(iconEl('check', 14), document.createTextNode(f));
+    ul.append(li);
+  }
+  card.append(ul);
+
+  const checkoutHref = buildCheckoutHref(reqTier.key);
+  const acts = create('div', '', 'actions');
+  if (checkoutHref) {
+    acts.append(
+      btnWithIcon('crown', `Checkout ${reqTier.displayLabel} (${reqTier.price}) →`, () => {
+        window.open(checkoutHref, '_blank', 'noopener');
+        dialog.close();
+      })
+    );
+  }
+  acts.append(
+    btnWithIcon('sparkles', 'Compare Plans / Redeem Code', () => {
+      dialog.close();
+      location.hash = '#profile';
+    }, checkoutHref ? 'btn-soft' : ''),
+    button('Maybe Later', () => dialog.close(), true)
+  );
+  box.append(badgeRow, descP, card, acts);
+  show(`Upgrade Required: ${featureTitle}`, box);
+}
+
+function requireTier(minLevel, featureTitle, description = '') {
+  if (getUserTierLevel() >= minLevel) return true;
+  const reqTier = TIER_CATALOG.find(t => t.level === minLevel) || TIER_CATALOG[1];
+  pushNotification({
+    icon: 'crown',
+    tone: 'amber',
+    title: `${featureTitle} requires ${reqTier.displayLabel}`,
+    sub: `Upgrade from ${getActiveTier().displayLabel} to ${reqTier.displayLabel} (${reqTier.price}) to unlock.`,
+    targetHash: '#profile'
+  });
+  report(`${featureTitle} requires the ${reqTier.displayLabel} plan or higher.`, true);
+  showUpgradeModal(reqTier, featureTitle, description);
+  return false;
+}
+
+function getCurrentPersonaState() {
+  return getActivePersonaModules(settings, getUserTierLevel());
+}
+
+function collectLeadResearchAssets(lead = {}) {
+  const images = [];
+  const seenImg = new Set();
+  const pushImg = (url, label, sub = '', warn = false, contain = false) => {
+    if (!url || !/^https?:\/\//i.test(url) || seenImg.has(url)) return;
+    seenImg.add(url);
+    images.push({ url, label, sub, warn, contain });
+  };
+
+  if (lead.logoUrl) pushImg(lead.logoUrl, 'Brand Logo', 'Extracted from website header / touch icon', false, true);
+  if (lead.ogImage) pushImg(lead.ogImage, 'Social Share Preview (og:image)', 'Open Graph social card image');
+  if (lead.imageUrl) pushImg(lead.imageUrl, 'Map / Listing Photo', 'Business listing thumbnail');
+  for (const img of lead.siteImages || []) {
+    pushImg(
+      img.url,
+      img.missingAlt ? 'Website Image (Missing Alt)' : 'Website Visual',
+      img.alt ? `Alt: "${img.alt}"` : 'No alt text attribute found on <img>',
+      Boolean(img.missingAlt)
+    );
+  }
+  for (const prod of lead.shopifyProducts || []) {
+    if (prod.image) {
+      pushImg(prod.image, `Product: ${prod.title}`, prod.price ? `Price: $${prod.price}` : 'Store catalog item');
+    }
+  }
+
+  const links = [];
+  const seenLinks = new Set();
+  const pushLink = (category, url, note = '', broken = false) => {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    const key = `${category}|${url}`;
+    if (seenLinks.has(key)) return;
+    seenLinks.add(key);
+    links.push({ category, url, note, broken });
+  };
+
+  if (lead.website) pushLink('Official Website', lead.website, lead.platform || 'Primary homepage');
+  if (lead.channelMeta?.listingUrl && lead.channelMeta.listingUrl !== lead.website) {
+    const cmLabel = lead.channelMeta.channel === 'new_domain'
+      ? 'Certificate Transparency Log (crt.sh)'
+      : lead.channelMeta.channel === 'job_board'
+        ? `Job Post (${lead.channelMeta.openRole || 'Hiring'})`
+        : `Channel Profile (${lead.channelMeta.badgeLabel || 'Source'})`;
+    pushLink(cmLabel, lead.channelMeta.listingUrl, 'Original discovery proof');
+  }
+  for (const bioLink of (lead.channelMeta?.outboundBioLinks || []).slice(0, 4)) {
+    pushLink('Outbound Bio / Profile Link', bioLink, 'Extracted from rented profile');
+  }
+  if (lead.contactPage) pushLink('Contact Page', lead.contactPage, 'Crawled for direct contact details');
+  if (lead.contactFormSource && lead.contactFormSource !== lead.contactPage) {
+    pushLink('Lead / Contact Form', lead.contactFormSource, 'Form detected on page');
+  }
+  for (const pg of lead.crawledPages || []) {
+    if (pg !== lead.website && pg !== lead.contactPage) pushLink('Crawled Subpage', pg, 'Scanned by Job Hunta crawler');
+  }
+  if (lead.source) {
+    pushLink(lead.redditMeta ? `Reddit Post (r/${lead.redditMeta.subreddit})` : 'Discovery Source / Map', lead.source, lead.searchRank ? `Rank #${lead.searchRank}` : 'Original listing');
+  }
+  if (lead.emailSources && typeof lead.emailSources === 'object') {
+    for (const [em, srcUrl] of Object.entries(lead.emailSources)) {
+      pushLink(`Email Proof (${em})`, srcUrl, 'Page where email was verified');
+    }
+  }
+  if (lead.phone && lead.phoneSource) {
+    pushLink(`Phone Proof (${lead.phone})`, lead.phoneSource, 'Page where phone number was found');
+  }
+  const socialDefs = [
+    ['Instagram', lead.instagram],
+    ['Facebook', lead.facebook],
+    ['LinkedIn', lead.linkedin],
+    ['TikTok', lead.tiktok],
+    ['X / Twitter', lead.twitter],
+    ['YouTube', lead.youtube]
+  ];
+  for (const [sName, sUrl] of socialDefs) {
+    if (sUrl) pushLink(`Social · ${sName}`, sUrl, 'Linked social profile');
+  }
+  for (const kl of (lead.keyLinks || []).slice(0, 5)) {
+    pushLink(`Site Link · ${kl.label}`, kl.url, 'Navigation / CTA link');
+  }
+  if (lead.robotsTxtUrl) {
+    pushLink('SEO · robots.txt', lead.robotsTxtUrl, lead.robotsTxtOk === false ? 'Missing / Error' : '200 OK', lead.robotsTxtOk === false);
+  }
+  if (lead.sitemapXmlUrl) {
+    pushLink('SEO · sitemap.xml', lead.sitemapXmlUrl, lead.sitemapXmlOk === false ? 'Missing / Error' : '200 OK', lead.sitemapXmlOk === false);
+  }
+  for (const bl of lead.brokenLinks || []) {
+    pushLink(`Broken Link (HTTP ${bl.status || 404})`, bl.url, 'Broken internal link spotted', true);
+  }
+  for (const ba of lead.brokenAssets || []) {
+    pushLink(`Broken Image (HTTP ${ba.status || 404})`, ba.url, 'Broken image asset spotted', true);
+  }
+
+  return { images, links };
+}
+
+function buildResearchEvidenceText(lead = {}) {
+  const { images, links } = collectLeadResearchAssets(lead);
+  const lines = [
+    `RESEARCH & VERIFIED SOURCE EVIDENCE — ${(lead.name || 'Business').toUpperCase()}`,
+    `Location / Market: ${[lead.industry, lead.city].filter(Boolean).join(' · ') || 'N/A'}`,
+    lead.website ? `Website Reviewed: ${lead.website}` : 'Website Reviewed: No official website linked',
+    lead.auditReport?.overallScore !== undefined ? `Website Audit Health Score: ${lead.auditReport.overallScore}/100${lead.auditReport.ttfbMs ? ` (${lead.auditReport.ttfbMs}ms response)` : ''}` : '',
+    lead.platform ? `Detected Platform & Stack: ${lead.platform}${lead.techStack?.length ? ` (${lead.techStack.join(', ')})` : ''}` : ''
+  ].filter(Boolean);
+
+  if (lead.siteTitle || lead.metaDescription || lead.headings?.length) {
+    lines.push('\n1. ON-PAGE POSITIONING & HEADINGS REVIEWED:');
+    if (lead.siteTitle) lines.push(`• Page Title (<title>): "${lead.siteTitle}"`);
+    if (lead.metaDescription) lines.push(`• Meta Description: "${lead.metaDescription}"`);
+    if (lead.headings?.length) lines.push(`• Main Headings (H1/H2): ${lead.headings.slice(0, 5).join(' | ')}`);
+  }
+
+  if (links.length) {
+    lines.push(`\n2. VERIFIED LINKS, PAGES & SOURCES (${links.length}):`);
+    for (const l of links) {
+      lines.push(`• [${l.category}] ${l.url}${l.note ? ` — ${l.note}` : ''}`);
+    }
+  }
+
+  if (images.length) {
+    lines.push(`\n3. VISUAL ASSETS & PICTURES CAPTURED (${images.length}):`);
+    for (const img of images) {
+      lines.push(`• [${img.label}] ${img.url}${img.sub ? ` (${img.sub})` : ''}`);
+    }
+  }
+
+  if (lead.aiBrief?.gaps?.length) {
+    lines.push(`\n4. KEY AUDIT FINDINGS IDENTIFIED:`);
+    lead.aiBrief.gaps.slice(0, 8).forEach((g, idx) => {
+      lines.push(`${idx + 1}. ${g.replace(/^\[Spotted Issue\]\s*/i, '')}`);
+    });
+  }
+
+  return lines.join('\n');
+}
+
+function buildResearchEvidenceHtml(lead = {}) {
+  const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const { images, links } = collectLeadResearchAssets(lead);
+  const senderName = esc(settings.senderName || currentUser?.name || 'Digital Specialist');
+  const senderService = esc(settings.senderService || getCurrentPersonaState().persona.defaultService || '');
+  const score = lead.auditReport?.overallScore;
+
+  const imgCards = images.map(img => `
+    <div class="img-card">
+      <div class="thumb"><img src="${esc(img.url)}" alt="${esc(img.label)}"></div>
+      <div class="meta">
+        <span class="tag ${img.warn ? 'warn' : ''}">${esc(img.label)}</span>
+        <p>${esc(img.sub || '')}</p>
+        <a href="${esc(img.url)}" target="_blank" rel="noreferrer">Open Full Image ↗</a>
+      </div>
+    </div>`).join('');
+
+  const linkRows = links.map(l => `
+    <tr class="${l.broken ? 'broken' : ''}">
+      <td><strong>${esc(l.category)}</strong></td>
+      <td><a href="${esc(l.url)}" target="_blank" rel="noreferrer">${esc(l.url)}</a></td>
+      <td>${esc(l.note || '')}</td>
+    </tr>`).join('');
+
+  const findingsList = (lead.aiBrief?.gaps || (lead.auditReport?.findings || []).map(f => `${f.title} — ${f.businessImpact || f.detail || ''}`)).slice(0, 8)
+    .map(g => `<li>${esc(String(g).replace(/^\[Spotted Issue\]\s*/i, ''))}</li>`).join('');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Research &amp; Audit Evidence — ${esc(lead.name || 'Business')}</title>
+<style>
+  body{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f4f8f6;color:#0f172a;margin:0;padding:28px 16px;line-height:1.55}
+  .wrap{max-width:920px;margin:0 auto;display:grid;gap:20px}
+  .hero{background:linear-gradient(135deg,#042e2a,#065f46);color:#fff;padding:28px;border-radius:18px}
+  .hero h1{margin:0 0 6px;font-size:26px}
+  .hero p{margin:0;color:#d1fae5;font-size:14px}
+  .pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+  .pill{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.24);padding:4px 12px;border-radius:99px;font-size:12px;font-weight:600}
+  .card{background:#fff;border:1px solid #dce8e3;border-radius:16px;padding:22px}
+  .card h2{margin:0 0 12px;font-size:17px;color:#065f46}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+  .img-card{border:1px solid #e2ece8;border-radius:12px;overflow:hidden;background:#fafcfb}
+  .thumb{height:130px;background:#eef3f1;display:grid;place-items:center;overflow:hidden}
+  .thumb img{width:100%;height:100%;object-fit:cover}
+  .meta{padding:10px 12px;font-size:12px}
+  .meta p{margin:6px 0;color:#475569}
+  .meta a{color:#059669;font-weight:600;text-decoration:none}
+  .tag{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:700;background:#d1fae5;color:#065f46}
+  .tag.warn{background:#fef3c7;color:#b45309}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:9px 10px;border-bottom:1px solid #edf3f0;word-break:break-word}
+  th{font-size:11px;text-transform:uppercase;color:#64748b}
+  tr.broken td{background:#fef2f2;color:#991b1b}
+  a{color:#059669}
+  ul{margin:0;padding-left:20px;display:grid;gap:8px;font-size:14px}
+  .foot{text-align:center;font-size:12.5px;color:#64748b;padding:8px}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <h1>Research &amp; Digital Audit Evidence: ${esc(lead.name || 'Client')}</h1>
+      <p>Compiled by ${senderName}${senderService ? ` · ${senderService}` : ''}</p>
+      <div class="pills">
+        ${lead.website ? `<span class="pill">Website: ${esc(lead.website)}</span>` : ''}
+        ${lead.platform ? `<span class="pill">Platform: ${esc(lead.platform)}</span>` : ''}
+        ${score !== undefined ? `<span class="pill">Health Score: ${esc(score)}/100</span>` : ''}
+        ${lead.searchRank ? `<span class="pill">Search Rank: #${esc(lead.searchRank)}</span>` : ''}
+      </div>
+    </section>
+    ${(lead.siteTitle || lead.metaDescription || lead.headings?.length) ? `
+    <section class="card">
+      <h2>1. On-Page Copy &amp; Positioning Reviewed</h2>
+      ${lead.siteTitle ? `<p><strong>Page Title (&lt;title&gt;):</strong> ${esc(lead.siteTitle)}</p>` : ''}
+      ${lead.metaDescription ? `<p><strong>Meta Description:</strong> ${esc(lead.metaDescription)}</p>` : ''}
+      ${lead.headings?.length ? `<p><strong>Key Headings (H1/H2):</strong> ${esc(lead.headings.slice(0, 6).join(' · '))}</p>` : ''}
+      ${lead.techStack?.length ? `<p><strong>Detected Tech Stack:</strong> ${esc(lead.techStack.join(', '))}</p>` : ''}
+    </section>` : ''}
+    ${images.length ? `
+    <section class="card">
+      <h2>2. Visual Assets, Screenshots &amp; Pictures Reviewed (${images.length})</h2>
+      <div class="grid">${imgCards}</div>
+    </section>` : ''}
+    ${links.length ? `
+    <section class="card">
+      <h2>3. Verified Links, Crawled Pages &amp; Sources (${links.length})</h2>
+      <table>
+        <thead><tr><th>Source Type</th><th>Verified URL</th><th>Notes</th></tr></thead>
+        <tbody>${linkRows}</tbody>
+      </table>
+    </section>` : ''}
+    ${findingsList ? `
+    <section class="card">
+      <h2>4. Key Findings &amp; Growth Opportunities</h2>
+      <ul>${findingsList}</ul>
+    </section>` : ''}
+    <div class="foot">Prepared for ${esc(lead.name || 'your team')} by ${senderName}</div>
+  </div>
+</body>
+</html>`;
+}
+
+function makeResearchHtmlAttachment(lead = {}) {
+  const htmlDoc = buildResearchEvidenceHtml(lead);
+  const slug = (lead.name || 'business').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'business';
+  const bytes = new TextEncoder().encode(htmlDoc);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return {
+    filename: `${slug}-research-evidence.html`,
+    mimeType: 'text/html',
+    dataBase64: btoa(binary),
+    size: bytes.length,
+    htmlDoc
+  };
+}
+
+function getSelectedEvidenceForLead(lead = {}) {
+  const { images, links } = collectLeadResearchAssets(lead);
+  const selectedImgUrls = Array.isArray(lead.selectedProofImages)
+    ? lead.selectedProofImages
+    : images.slice(0, 3).map(i => i.url);
+  const selectedLinkUrls = Array.isArray(lead.selectedProofLinks)
+    ? lead.selectedProofLinks
+    : links.slice(0, 6).map(l => l.url);
+
+  const chosenImages = images.filter(i => selectedImgUrls.includes(i.url));
+  const chosenLinks = links.filter(l => selectedLinkUrls.includes(l.url));
+  return { images, links, chosenImages, chosenLinks, selectedImgUrls, selectedLinkUrls };
+}
+
+function makeSolutionPackAttachment(lead = {}) {
+  const { persona, addedTools } = getCurrentPersonaState();
+  if (isSolutionPackStale(lead.solutionPack, persona, addedTools)) {
+    lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+  }
+  const htmlDoc = buildSolutionPackHtml(lead.solutionPack, lead, settings);
+  const slug = (lead.name || 'business').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'business';
+  const bytes = new TextEncoder().encode(htmlDoc);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return {
+    filename: `${slug}-4-phase-solution-pack.html`,
+    mimeType: 'text/html',
+    dataBase64: btoa(binary),
+    size: bytes.length
+  };
+}
+
+function buildRichHtmlEmailWithEvidence(plainBody = '', lead = {}, includeProofCard = true) {
+  const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const linkify = escapedText => escapedText.replace(/(https?:\/\/[^\s<)]+)/g, '<a href="$1" style="color:#059669;font-weight:600">$1</a>');
+  const paragraphsHtml = String(plainBody || '')
+    .split(/\n{2,}/)
+    .map(block => `<p style="margin:0 0 14px;white-space:pre-line">${linkify(esc(block))}</p>`)
+    .join('');
+
+  if (!includeProofCard) {
+    return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14.5px;line-height:1.6;color:#0f172a;max-width:680px">${paragraphsHtml}</div>`;
+  }
+
+  const { chosenImages, chosenLinks } = getSelectedEvidenceForLead(lead);
+  const score = lead.auditReport?.overallScore;
+  const imgRow = chosenImages.slice(0, 3).map(img => `
+    <td style="width:33%;padding:4px;vertical-align:top">
+      <div style="border:1px solid #dce8e3;border-radius:10px;overflow:hidden;background:#ffffff">
+        <a href="${esc(img.url)}" target="_blank" style="display:block;text-decoration:none">
+          <img src="${esc(img.url)}" alt="${esc(img.label)}" style="width:100%;height:96px;object-fit:cover;display:block;background:#f1f5f9">
+        </a>
+        <div style="padding:6px 8px;font-size:11px;color:#334155">
+          <strong style="display:block;color:#065f46">${esc(img.label)}</strong>
+          <span>${esc((img.sub || '').slice(0, 56))}</span>
+        </div>
+      </div>
+    </td>`).join('');
+
+  const linkItems = chosenLinks.slice(0, 7).map(l =>
+    `<li style="margin:0 0 5px"><strong>${esc(l.category)}:</strong> <a href="${esc(l.url)}" style="color:#059669">${esc(l.url)}</a>${l.note ? ` <span style="color:#64748b">(${esc(l.note)})</span>` : ''}</li>`
+  ).join('');
+
+  const appendix = (imgRow || linkItems) ? `
+    <div style="margin-top:22px;border:1px solid #b7ebd3;border-radius:14px;background:#f4fbf8;padding:16px 18px">
+      <div style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;color:#065f46;margin-bottom:8px">
+        Verified Research &amp; Audit Proof — ${esc(lead.name || 'Website Review')}${score !== undefined ? ` (Health Score: ${esc(score)}/100)` : ''}
+      </div>
+      ${imgRow ? `<table role="presentation" style="width:100%;border-collapse:collapse;margin-bottom:10px"><tr>${imgRow}</tr></table>` : ''}
+      ${linkItems ? `<div style="font-size:12.5px;color:#1e293b"><strong>Pages &amp; Sources Checked:</strong><ul style="margin:6px 0 0;padding-left:18px">${linkItems}</ul></div>` : ''}
+    </div>` : '';
+
+  return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14.5px;line-height:1.6;color:#0f172a;max-width:680px">${paragraphsHtml}${appendix}</div>`;
+}
+
+async function launchComposeWithFullAiBundle(lead, triggerBtn = null, overridePitch = null) {
+  if (!requireTier(2, 'Send AI Email with Attached Research Docs & Pictures', 'Attach visual research dossiers, captured site pictures, and clickable link proof directly in Gmail on Silver (Starter) and above.')) {
+    return;
+  }
+  const origLabel = triggerBtn ? [...triggerBtn.childNodes] : null;
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Bundling docs, pictures & links…';
+  }
+  try {
+    if (lead.website && !(lead.crawledPages || []).length && !(lead.siteImages || []).length) {
+      try {
+        const enriched = await api('/api/enrich', { website: lead.website });
+        lead.scanned = true;
+        applyEnrichmentToItem(lead, enriched);
+        persist();
+      } catch {}
+    }
+    const { chosenImages, chosenLinks } = getSelectedEvidenceForLead(lead);
+    const bundledAttachments = [makeResearchHtmlAttachment(lead)];
+
+    if (chosenImages.length) {
+      try {
+        const imgRes = await api('/api/evidence-assets', {
+          items: chosenImages.slice(0, 3).map(i => ({ url: i.url, label: i.label }))
+        });
+        for (const att of imgRes.attachments || []) {
+          if (bundledAttachments.length < 5) bundledAttachments.push(att);
+        }
+      } catch {}
+    }
+
+    const baseSubj = overridePitch?.subject || lead.aiBrief?.pitchSubject || `Audit Report & Research Documentation for ${lead.name}`;
+    let baseBody = overridePitch?.body || lead.aiBrief?.pitchBody ||
+      `Hi ${lead.name} team,\n\nI’ve put together a detailed review of ${lead.name} along with our visual Research & Audit Documentation attached to this email.\n\nBest regards,\n${settings.senderName || currentUser?.name || ''}`;
+
+    if (chosenLinks.length && !/VERIFIED PAGES & LINKS REVIEWED:/i.test(baseBody)) {
+      const linksSnippet = chosenLinks.slice(0, 5).map(l => `• ${l.category}: ${l.url}${l.note ? ` (${l.note})` : ''}`).join('\n');
+      baseBody = `${baseBody.trim()}\n\nVERIFIED PAGES & LINKS REVIEWED:\n${linksSnippet}\n\n(Attached: Visual Research & Audit Dossier${bundledAttachments.length > 1 ? ` + ${bundledAttachments.length - 1} captured site image(s)` : ''})`;
+    }
+
+    compose(lead, null, null, {
+      subject: baseSubj,
+      body: baseBody,
+      attachments: bundledAttachments,
+      richProofDefault: true
+    });
+    report(`Prepared Gmail draft with ${bundledAttachments.length} attachment(s) (Research Document + captured pictures & links).`);
+  } finally {
+    if (triggerBtn && origLabel) {
+      triggerBtn.disabled = false;
+      triggerBtn.replaceChildren(...origLabel);
+    }
+  }
+}
+
+function renderResearchEvidenceSection(lead) {
+  const { images, links, chosenImages, chosenLinks, selectedImgUrls, selectedLinkUrls } = getSelectedEvidenceForLead(lead);
+  const wrap = create('section', '', 'evidence-dossier');
+
+  const head = create('div', '', 'heading');
+  head.style.margin = '0';
+  const titleBox = create('div');
+  const titleLine = create('div', '', 'actions');
+  const hlBadge = create('span', '', 'pill');
+  hlBadge.append(iconEl('sparkles', 12), document.createTextNode(`${chosenImages.length}/${images.length} Picture${images.length === 1 ? '' : 's'} · ${chosenLinks.length}/${links.length} Link${links.length === 1 ? '' : 's'} Selected`));
+  titleLine.append(create('h3', 'Highlighted Business Research & Evidence (Used by AI)'), hlBadge);
+  titleBox.append(
+    titleLine,
+    create('p', 'Check or uncheck any picture or link below — click "Bundle & Send Docs, Pictures + Links" to attach the Research Document, real picture files, and verified links directly to your outgoing email.', 'small')
+  );
+
+  const shareActs = create('div', '', 'actions');
+  if (lead.website && !images.length && !(lead.crawledPages || []).length) {
+    shareActs.append(btnWithIcon('refresh', 'Scan Website for Pictures & Links', async e => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Scanning website…';
+      try {
+        const enriched = await api('/api/enrich', { website: lead.website });
+        lead.scanned = true;
+        applyEnrichmentToItem(lead, enriched);
+        persist();
+        renderBusinessPage();
+        report(`Extracted pictures, links, and technical signals from ${lead.name}.`);
+      } catch (err) {
+        report(err.message, true);
+        btn.disabled = false;
+        btn.textContent = 'Scan Website for Pictures & Links';
+      }
+    }, 'btn-soft', 13));
+  }
+  shareActs.append(
+    btnWithIcon('mail', 'Bundle & Send Docs, Pictures + Links', e => launchComposeWithFullAiBundle(lead, e.currentTarget), '', 13),
+    btnWithIcon('copy', 'Copy Research Links & Proof', async () => {
+      try {
+        await navigator.clipboard.writeText(buildResearchEvidenceText(lead));
+        report('Copied formatted research documentation & links to clipboard.');
+      } catch {}
+    }, 'btn-soft', 13),
+    btnWithIcon('fileText', 'Download Evidence (.html)', () => {
+      const { filename, htmlDoc } = makeResearchHtmlAttachment(lead);
+      const url = URL.createObjectURL(new Blob([htmlDoc], { type: 'text/html;charset=utf-8' }));
+      const a = create('a');
+      a.href = url;
+      a.download = filename;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      report(`Downloaded ${filename}.`);
+    }, 'btn-soft', 13)
+  );
+  head.append(titleBox, shareActs);
+  wrap.append(head);
+
+  // 1. Highlighted Scraped Copy & Deep Technical Signals Block
+  if (lead.siteTitle || lead.metaDescription || lead.headings?.length || lead.techStack?.length || lead.redditMeta || lead.schemaTypes?.length || lead.ctaButtons?.length || lead.serverMeta) {
+    const sigBlock = create('div', '', 'evidence-block');
+    const h4 = create('h4');
+    h4.append(iconEl('checkCircle', 14), document.createTextNode('Documented Positioning, Schema, CTAs & Server Telemetry'));
+    const qGrid = create('div', '', 'evidence-quotes-grid');
+    const addQuote = (lbl, val) => {
+      if (!val) return;
+      const qb = create('div', '', 'evidence-quote-box');
+      qb.append(create('small', lbl), create('div', val));
+      qGrid.append(qb);
+    };
+    if (lead.redditMeta) {
+      addQuote(`Reddit Post (r/${lead.redditMeta.subreddit})`, `${lead.redditMeta.postTitle}${lead.redditMeta.budgetHint ? ` · ${lead.redditMeta.budgetHint}` : ''}`);
+    }
+    addQuote('Website <title>', lead.siteTitle);
+    addQuote('Meta Description', lead.metaDescription || (lead.website ? 'Missing on homepage (flagged by AI)' : ''));
+    if (lead.headings?.length) addQuote('H1 / H2 Headings', lead.headings.slice(0, 4).join(' · '));
+    if (lead.ctaButtons?.length) addQuote('CTA Buttons Found', lead.ctaButtons.join(' · '));
+    if (lead.website) addQuote('Schema.org JSON-LD', lead.schemaTypes?.length ? lead.schemaTypes.join(', ') : 'No JSON-LD structured schema detected');
+    if (lead.platform || lead.techStack?.length) {
+      addQuote('Platform & Tech Stack', [lead.platform, ...(lead.techStack || [])].filter(Boolean).join(' · '));
+    }
+    if (lead.auditReport?.overallScore !== undefined || lead.serverMeta) {
+      const sm = lead.serverMeta || {};
+      const secFlags = [sm.hasHsts && 'HSTS', sm.hasCsp && 'CSP', sm.hasXFrameOptions && 'X-Frame'].filter(Boolean);
+      addQuote(
+        'HTTP & Security Telemetry',
+        `${lead.auditReport?.overallScore !== undefined ? `${lead.auditReport.overallScore}/100 Health · ` : ''}${sm.ttfbMs || lead.auditReport?.ttfbMs ? `${sm.ttfbMs || lead.auditReport?.ttfbMs}ms TTFB · ` : ''}${secFlags.length ? `Headers: ${secFlags.join(', ')}` : 'Missing HSTS/CSP headers'}`
+      );
+    }
+    if (lead.blockingScriptUrls?.length) {
+      addQuote('Render-Blocking <head> Scripts', `${lead.blockingScriptUrls.length} script(s): ${lead.blockingScriptUrls.map(u => u.split('/').pop()?.split('?')[0] || u).slice(0, 3).join(', ')}`);
+    }
+    sigBlock.append(h4, qGrid);
+    wrap.append(sigBlock);
+  }
+
+  // 2. Selectable Highlighted Pictures & Visual Assets Block
+  const picBlock = create('div', '', 'evidence-block');
+  const picH4 = create('h4');
+  picH4.append(iconEl('camera', 14), document.createTextNode(`Captured Pictures, Logos & Store Visuals (${images.length} — check up to 3 to attach as files)`));
+  picBlock.append(picH4);
+  if (images.length) {
+    const mGrid = create('div', '', 'evidence-media-grid');
+    for (const img of images) {
+      const isSelected = selectedImgUrls.includes(img.url);
+      const card = create('div', '', 'evidence-img-card' + (isSelected ? ' selected' : ''));
+      const thumb = create('div', '', 'evidence-img-thumb' + (img.contain ? ' contain' : ''));
+      const imgEl = create('img');
+      imgEl.src = img.url;
+      imgEl.alt = img.label;
+      imgEl.loading = 'lazy';
+      imgEl.onerror = () => { card.style.display = 'none'; };
+      const tag = create('span', img.label, 'evidence-img-tag' + (img.warn ? ' warn' : ''));
+      thumb.append(imgEl, tag);
+
+      const meta = create('div', '', 'evidence-img-meta');
+      const selLabel = create('label', '', 'evidence-select-row');
+      const selCb = create('input');
+      selCb.type = 'checkbox';
+      selCb.checked = isSelected;
+      selCb.onchange = () => {
+        const next = new Set(Array.isArray(lead.selectedProofImages) ? lead.selectedProofImages : selectedImgUrls);
+        if (selCb.checked) {
+          if (next.size >= 3) {
+            selCb.checked = false;
+            report('Select up to 3 pictures per email so attachments stay fast and lightweight.', true);
+            return;
+          }
+          next.add(img.url);
+        } else {
+          next.delete(img.url);
+        }
+        lead.selectedProofImages = [...next];
+        persist();
+        renderBusinessPage();
+      };
+      selLabel.append(selCb, document.createTextNode('Attach to Email'));
+
+      meta.append(selLabel, create('strong', img.label), create('small', img.sub || img.url));
+      const acts = create('div', '', 'evidence-img-acts');
+      const openLink = create('a', 'View ↗');
+      openLink.href = img.url;
+      openLink.target = '_blank';
+      openLink.rel = 'noreferrer';
+      const copyBtn = create('button', 'Copy Link');
+      copyBtn.type = 'button';
+      copyBtn.onclick = async () => {
+        try { await navigator.clipboard.writeText(img.url); report('Copied image link to clipboard.'); } catch {}
+      };
+      acts.append(openLink, copyBtn);
+      meta.append(acts);
+      card.append(thumb, meta);
+      mGrid.append(card);
+    }
+    picBlock.append(mGrid);
+  } else {
+    picBlock.append(create('p', lead.website ? 'Click "Scan Website for Pictures & Links" or "Regenerate AI" to extract visual assets from their site.' : 'No official website linked — no website images available.', 'small'));
+  }
+  wrap.append(picBlock);
+
+  // 3. Selectable Highlighted Verified Links & Crawled Pages Block
+  const linkBlock = create('div', '', 'evidence-block');
+  const linkH4 = create('h4');
+  linkH4.append(iconEl('globe', 14), document.createTextNode(`Verified Links, Crawled Pages & Contact Proof (${links.length} — check to include in email)`));
+  linkBlock.append(linkH4);
+  if (links.length) {
+    const lGrid = create('div', '', 'evidence-links-list');
+    for (const l of links) {
+      const isSelected = selectedLinkUrls.includes(l.url);
+      const row = create('div', '', 'evidence-link-item' + (l.broken ? ' broken' : '') + (isSelected ? ' selected' : ''));
+      const cb = create('input');
+      cb.type = 'checkbox';
+      cb.checked = isSelected;
+      cb.title = 'Include this link in email proof';
+      cb.style.cssText = 'width:15px;height:15px;margin:0;accent-color:var(--green);flex-shrink:0;cursor:pointer';
+      cb.onchange = () => {
+        const next = new Set(Array.isArray(lead.selectedProofLinks) ? lead.selectedProofLinks : selectedLinkUrls);
+        if (cb.checked) next.add(l.url);
+        else next.delete(l.url);
+        lead.selectedProofLinks = [...next];
+        persist();
+        renderBusinessPage();
+      };
+
+      const main = create('div', '', 'evidence-link-main');
+      const catSpan = create('span', `${l.category}${l.note ? ` · ${l.note}` : ''}`);
+      const a = create('a', l.url.replace(/^https?:\/\/(www\.)?/, ''));
+      a.href = l.url;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.title = l.url;
+      main.append(catSpan, a);
+
+      const cp = create('button', '', 'icon-ghost');
+      cp.type = 'button';
+      cp.title = 'Copy URL';
+      cp.append(iconEl('copy', 13));
+      cp.onclick = async () => {
+        try { await navigator.clipboard.writeText(l.url); report(`Copied ${l.url}`); } catch {}
+      };
+      row.append(cb, main, cp);
+      lGrid.append(row);
+    }
+    linkBlock.append(lGrid);
+  } else {
+    linkBlock.append(create('p', 'No external links recorded for this lead yet.', 'small'));
+  }
+  wrap.append(linkBlock);
+
+  return wrap;
+}
+
+function getPersonaSettingsPayload() {
+  return {
+    persona: settings.persona || 'web_dev',
+    addedTools: Array.isArray(settings.addedTools) ? settings.addedTools : [],
+    senderName: settings.senderName || '',
+    senderService: settings.senderService || ''
+  };
+}
+
+function isSolutionPackStale(pack, activePersona, activeAddedTools = []) {
+  if (!pack || pack.personaId !== activePersona?.id) return true;
+  const packTools = Array.isArray(pack.addedTools) ? [...pack.addedTools].sort().join(',') : '';
+  const curTools = Array.isArray(activeAddedTools) ? [...activeAddedTools].sort().join(',') : '';
+  return packTools !== curTools;
+}
+
+function switchActivePersona(newPersonaId, { keepAddedTools = false, silent = false } = {}) {
+  const chosen = getPersonaConfig(newPersonaId);
+  settings.persona = chosen.id;
+  if (!keepAddedTools) {
+    // By default, switching persona turns OFF non-persona added tools so the pitch stays 100% focused
+    settings.addedTools = [];
+  } else {
+    settings.addedTools = getActivePersonaModules(settings, getUserTierLevel()).addedTools;
+  }
+  const headerSel = $('#header-persona-select');
+  if (headerSel && headerSel.value !== chosen.id) headerSel.value = chosen.id;
+  persist();
+  if (!silent) {
+    report(`Switched active persona to "${chosen.title}". Non-persona added tools are turned off by default (enable extras in Settings if needed).`);
+  }
+}
+
+function buildPersonaAndAddedToolsCard(onChanged) {
+  const tierLevel = getUserTierLevel();
+  const activeTier = getActiveTier();
+  const { persona, addedTools, availableExtraModules, maxAddedTools } = getCurrentPersonaState();
+
+  const wrap = create('article', '', 'surface card-pad');
+  const head = create('div', '', 'setting-card-head');
+  const titleWrap = create('div', '', 'setting-card-title');
+  const ico = create('div', '', 'setting-ico');
+  ico.append(iconEl(persona.icon || 'sparkles', 19));
+  const txt = create('div');
+  txt.append(
+    create('h2', 'Outreach Persona & Added Pitch Tools'),
+    create('p', 'Choose your primary role so AI pitches, website audits, and 4-phase solution packs only include data relevant to your craft.')
+  );
+  titleWrap.append(ico, txt);
+  const lensPill = create('span', '', 'pill');
+  lensPill.append(iconEl('check', 12), document.createTextNode(`${persona.label}${addedTools.length ? ` + ${addedTools.length} Added` : ''}`));
+  head.append(titleWrap, lensPill);
+  wrap.append(head);
+
+  // 1. 6 Persona Cards
+  const pGrid = create('div', '', 'persona-grid');
+  for (const p of PERSONA_CATALOG) {
+    const isActive = p.id === persona.id;
+    const card = create('div', '', 'persona-card' + (isActive ? ' active' : ''));
+    const cHead = create('div', '', 'persona-card-head');
+    const cTitle = create('div', '', 'persona-card-title');
+    cTitle.append(iconEl(p.icon || 'sparkles', 16), document.createTextNode(p.label));
+    cHead.append(cTitle);
+    if (isActive) cHead.append(create('span', 'Active', 'pill'));
+    const coreNames = p.coreModules.map(k => PERSONA_TOOL_MODULES[k]?.shortLabel).filter(Boolean).join(' + ');
+    card.append(
+      cHead,
+      create('p', p.tagline),
+      create('small', `Core Default: ${coreNames}`, 'small')
+    );
+    card.onclick = () => {
+      switchActivePersona(p.id, { keepAddedTools: false });
+      if (onChanged) onChanged();
+    };
+    pGrid.append(card);
+  }
+  wrap.append(pGrid);
+
+  // 2. Added Tools Checkboxes (Turned OFF by default, tier-limited: Basic=0, Silver=1, Gold=2, Premium/Diamond=All)
+  const toolsBox = create('div', '', 'added-tools-box');
+  const tHead = create('div', '', 'heading');
+  tHead.style.margin = '0';
+  const tCopy = create('div');
+  tCopy.append(
+    create('strong', `Added Tools for ${persona.title} (Optional Checkboxes — Off by Default)`),
+    create('p', 'Check extra modules only if you want Job Hunta to include them as added tools in your audits, AI pitches, and solution packs.', 'small')
+  );
+  let allowanceText = '';
+  if (tierLevel === 1) allowanceText = 'Basic Plan: 0 Added Tools (Upgrade to Silver for +1, Gold for +2)';
+  else if (tierLevel === 2) allowanceText = `Silver Plan: ${addedTools.length} / 1 Added Tool Checked`;
+  else if (tierLevel === 3) allowanceText = `Gold Plan: ${addedTools.length} / 2 Added Tools Checked`;
+  else allowanceText = `${activeTier.displayLabel}: ${addedTools.length} / ${availableExtraModules.length} Checked (All Unlocked · Off by Default)`;
+
+  const allowancePill = create('span', allowanceText, tierLevel === 1 ? 'pill wait' : 'pill neutral');
+  tHead.append(tCopy, allowancePill);
+  toolsBox.append(tHead);
+
+  const cbGrid = create('div', '', 'added-tools-grid');
+  for (const mod of availableExtraModules) {
+    const isChecked = addedTools.includes(mod.key);
+    const isLockedByTier = !isChecked && addedTools.length >= maxAddedTools;
+    const lbl = create('label', '', 'tool-checkbox-card' + (isChecked ? ' checked' : '') + (isLockedByTier ? ' locked' : ''));
+    const cb = create('input');
+    cb.type = 'checkbox';
+    cb.checked = isChecked;
+    cb.onchange = () => {
+      if (cb.checked) {
+        if (tierLevel === 1) {
+          cb.checked = false;
+          requireTier(2, 'Added Persona Tools (+1 Extra Tool on Silver)', 'Basic plans include your core Persona signals only. Upgrade to Silver (Starter) to check 1 extra tool, Gold (Pro) to check 2, or Premium/Diamond for unlimited added tools.');
+          return;
+        }
+        if (tierLevel === 2 && addedTools.length >= 1) {
+          cb.checked = false;
+          requireTier(3, '2 Added Persona Tools (Gold / Pro)', 'Silver (Starter) lets you check 1 extra Added Tool. Upgrade to Gold (Pro) to check up to 2 extra tools, or Premium/Diamond to check any combination.');
+          return;
+        }
+        if (tierLevel === 3 && addedTools.length >= 2) {
+          cb.checked = false;
+          requireTier(4, 'Unlimited Added Persona Tools (Premium / Agency & Diamond)', 'Gold (Pro) lets you check up to 2 extra Added Tools. Upgrade to Premium (Agency) or Diamond to check any or all extra tools.');
+          return;
+        }
+        settings.addedTools = [...new Set([...addedTools, mod.key])];
+      } else {
+        settings.addedTools = addedTools.filter(k => k !== mod.key);
+      }
+      persist();
+      if (onChanged) onChanged();
+      report(
+        cb.checked
+          ? `Enabled "${mod.shortLabel}" as an added tool for your ${persona.label} persona.`
+          : `Turned off "${mod.shortLabel}" added tool.`
+      );
+    };
+
+    const copy = create('div', '', 'tool-checkbox-copy');
+    const titleSuffix = tierLevel === 1
+      ? ' [Starter+]'
+      : (isLockedByTier && tierLevel === 2)
+        ? ' [Pro+ for 2nd Tool]'
+        : (isLockedByTier && tierLevel === 3)
+          ? ' [Agency+ for 3+ Tools]'
+          : '';
+    copy.append(
+      create('strong', mod.label + titleSuffix),
+      create('small', mod.description)
+    );
+    lbl.append(cb, copy);
+    cbGrid.append(lbl);
+  }
+  toolsBox.append(cbGrid);
+  wrap.append(toolsBox);
+  return wrap;
+}
+
+const avatarColors = ['#0f4c81', '#059669', '#7c3aed', '#b45309', '#be185d', '#0369a1'];
+function getInitials(name = '') {
+  const parts = String(name).trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
+}
+function getAvatarColor(name = '') {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  return avatarColors[Math.abs(hash) % avatarColors.length];
+}
+function resolveLeadLogoUrl(leadOrName) {
+  if (!leadOrName || typeof leadOrName !== 'object') return '';
+  if (leadOrName.logoUrl && /^https?:\/\//i.test(leadOrName.logoUrl)) return leadOrName.logoUrl;
+  if (leadOrName.imageUrl && /^https?:\/\//i.test(leadOrName.imageUrl)) return leadOrName.imageUrl;
+  if (leadOrName.website) {
+    try {
+      const host = new URL(leadOrName.website).hostname;
+      if (host) return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=128`;
+    } catch {}
+  }
+  return '';
+}
+
+function makeAvatar(nameOrLead, large = false) {
+  const isObj = Boolean(nameOrLead && typeof nameOrLead === 'object');
+  const displayName = isObj ? (nameOrLead.name || 'Business') : String(nameOrLead || '?');
+  const logoSrc = isObj ? resolveLeadLogoUrl(nameOrLead) : '';
+  const el = create('div', '', 'biz-avatar' + (large ? ' lg' : ''));
+  const applyFallback = () => {
+    el.classList.remove('has-logo');
+    el.style.background = getAvatarColor(displayName);
+    el.textContent = getInitials(displayName);
+  };
+  if (logoSrc) {
+    el.classList.add('has-logo');
+    const img = create('img');
+    img.src = logoSrc;
+    img.alt = displayName;
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.onerror = applyFallback;
+    img.onload = () => {
+      if (img.naturalWidth < 12 || img.naturalHeight < 12) applyFallback();
+    };
+    el.append(img);
+    return el;
+  }
+  applyFallback();
+  return el;
+}
+
+function create(tag, value, className) {
+  const element = document.createElement(tag);
+  if (value) element.textContent = value;
+  if (className) element.className = className;
+  return element;
+}
+
+function button(label, handler, variant = '') {
+  const className = variant === true ? 'secondary' : variant;
+  const element = create('button', label, className);
+  element.type = 'button';
+  element.onclick = handler;
+  return element;
+}
+
+function btnWithIcon(iconName, label, handler, variant = '', iconSize = 15) {
+  const className = variant === true ? 'secondary' : variant;
+  const element = create('button', '', className);
+  element.type = 'button';
+  element.append(iconEl(iconName, iconSize), document.createTextNode(label));
+  element.onclick = handler;
+  return element;
+}
+
+function renderPagination(container, currentPage, totalPages, totalItems, onPageChange) {
+  if (!container) return;
+  if (totalPages <= 1) {
+    container.hidden = true;
+    return;
+  }
+  container.hidden = false;
+  const nums = create('div', '', 'page-nums');
+  const prev = create('button', '', 'page-num-btn');
+  prev.type = 'button';
+  prev.setAttribute('aria-label', 'Previous page');
+  prev.disabled = currentPage <= 1;
+  prev.append(iconEl('chevronLeft', 15));
+  prev.onclick = () => onPageChange(currentPage - 1);
+  nums.append(prev);
+
+  const pages = [];
+  if (totalPages <= 7) {
+    for (let i = 1; i <= totalPages; i++) pages.push(i);
+  } else {
+    pages.push(1);
+    if (currentPage > 3) pages.push('…');
+    const start = Math.max(2, currentPage - 1);
+    const end = Math.min(totalPages - 1, currentPage + 1);
+    for (let i = start; i <= end; i++) pages.push(i);
+    if (currentPage < totalPages - 2) pages.push('…');
+    pages.push(totalPages);
+  }
+  for (const p of pages) {
+    if (p === '…') {
+      nums.append(create('span', '…', 'small'));
+    } else {
+      const b = create('button', String(p), 'page-num-btn' + (p === currentPage ? ' active' : ''));
+      b.type = 'button';
+      b.onclick = () => onPageChange(p);
+      nums.append(b);
+    }
+  }
+
+  const next = create('button', '', 'page-num-btn');
+  next.type = 'button';
+  next.setAttribute('aria-label', 'Next page');
+  next.disabled = currentPage >= totalPages;
+  next.append(iconEl('chevronRight', 15));
+  next.onclick = () => onPageChange(currentPage + 1);
+  nums.append(next);
+
+  container.replaceChildren(nums);
+}
+
+async function api(path, payload) {
+  const response = await fetch(path, payload === undefined ? undefined : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+  });
+  const text = await response.text();
+  if (response.status === 413) {
+    throw new Error('Attachment is too large for the server (max 3 MB total). Try a smaller file or image.');
+  }
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`Server returned an invalid response (HTTP ${response.status}).`);
+  }
+  if (!response.ok) {
+    const errMsg = data.error || 'Request failed.';
+    if (response.status === 429 || /limit|quota/i.test(errMsg)) {
+      pushNotification({
+        icon: 'barChart',
+        tone: 'warn',
+        title: 'Daily quota limit reached',
+        sub: errMsg,
+        targetHash: '#profile'
+      });
+    }
+    throw new Error(errMsg);
+  }
+  return data;
+}
+
+function report(message = '', error = false) {
+  const notice = $('#notice');
+  notice.textContent = message;
+  notice.hidden = !message;
+  notice.classList.toggle('error', error);
+}
+
+function empty(iconName, title, description) {
+  const box = create('div', '', 'surface empty');
+  const mark = create('div', '', 'empty-ico');
+  mark.setAttribute('aria-hidden', 'true');
+  mark.append(iconEl(iconName || 'search', 22));
+  box.append(mark, create('h3', title), create('p', description));
+  return box;
+}
+
+let workspaceWrite = Promise.resolve();
+function syncWorkspaceToServer() {
+  if (!currentUser?.id) return;
+  const userId = currentUser.id;
+  const snapshot = JSON.parse(JSON.stringify({ userId, leads, settings }));
+  const request = workspaceWrite.then(() => {
+    if (currentUser?.id !== userId) throw new Error('Workspace changed before saving.');
+    return api('/api/workspace', snapshot);
+  });
+  workspaceWrite = request.catch(() => {});
+  return request;
+}
+
+function persist() {
+  if (currentUser?.id) {
+    localStorage.setItem(userLeadsKey(currentUser.id), JSON.stringify(leads));
+    localStorage.setItem(userSettingsKey(currentUser.id), JSON.stringify(settings));
+    syncWorkspaceToServer();
+  }
+  updateHeaderBadges();
+  renderDashboard();
+  renderLeads();
+  renderInbox();
+  renderBroadcast();
+  renderProfile();
+  renderSettings();
+  if (activeBusinessId && location.hash === '#business') renderBusinessPage();
+}
+
+const norm = value => (value || '').trim().toLowerCase();
+function duplicate(item, exclude) {
+  return leads.find(lead => lead.id !== exclude && (lead.id === item.id || (
+    norm(lead.name) === norm(item.name) &&
+    ((norm(lead.city) === norm(item.city) && (!lead.address || !item.address || norm(lead.address) === norm(item.address))) ||
+      (item.email && norm(lead.email) === norm(item.email)) ||
+      (item.address && norm(lead.address) === norm(item.address)))
+  )));
+}
+
+function blocked(email) {
+  return leads.some(lead => (lead.suppressed || []).includes(norm(email)));
+}
+
+function website(url, label) {
+  try {
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+    const link = create('a', label);
+    link.href = parsed.href;
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    link.onclick = e => e.stopPropagation();
+    return link;
+  } catch { return ''; }
+}
+
+function socialLinks(item) {
+  return [
+    website(item.facebook, 'Facebook'),
+    website(item.instagram, 'Instagram'),
+    website(item.twitter, 'X/Twitter'),
+    website(item.linkedin, 'LinkedIn'),
+    website(item.youtube, 'YouTube'),
+    website(item.tiktok, 'TikTok')
+  ].filter(Boolean);
+}
+
+function leadStatus(lead) {
+  if (['unsubscribe', 'bounced'].includes(lead.classification)) return statusNames[lead.classification];
+  if (lead.due && lead.due <= new Date().toLocaleDateString('en-CA')) return 'Follow-up due';
+  if (lead.classification && statusNames[lead.classification]) return statusNames[lead.classification];
+  if (lead.replied) return 'Replied';
+  if ((lead.threads || []).length) return 'Contacted';
+  return lead.email ? 'New' : 'Needs email';
+}
+
+function statusPillClass(status) {
+  if (status === 'Needs email' || status === 'Follow-up due' || status === 'Out of office') return 'pill wait';
+  if (status === 'Declined' || status === 'Unsubscribed' || status === 'Bounced') return 'pill warn';
+  return 'pill';
+}
+
+async function resizeAvatarImageFile(file) {
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.readAsDataURL(file);
+  });
+  const img = await new Promise((resolve, reject) => {
+    const i = new Image();
+    i.onload = () => resolve(i);
+    i.onerror = () => reject(new Error('Invalid image file.'));
+    i.src = dataUrl;
+  });
+  // Center-crop to a crisp 256x256 square JPEG so it syncs fast to Supabase & localStorage
+  const size = 256;
+  const side = Math.min(img.width, img.height);
+  const sx = Math.floor((img.width - side) / 2);
+  const sy = Math.floor((img.height - side) / 2);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, size, size);
+  ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+  return canvas.toDataURL('image/jpeg', 0.85);
+}
+
+function triggerProfilePhotoUpload() {
+  const input = create('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      report('Please choose a valid image file (JPG, PNG, or WebP).', true);
+      return;
+    }
+    try {
+      const croppedUrl = await resizeAvatarImageFile(file);
+      settings.avatarUrl = croppedUrl;
+      persist();
+      report('Profile picture updated and synced to your workspace.');
+    } catch (err) {
+      report(err.message || 'Could not process profile picture.', true);
+    }
+  };
+  input.click();
+}
+
+function renderUserAvatarVisual(containerEl, fallbackText) {
+  if (settings.avatarUrl) {
+    const img = create('img');
+    img.src = settings.avatarUrl;
+    img.alt = currentUser?.name || 'Profile picture';
+    img.onerror = () => { containerEl.textContent = fallbackText; };
+    containerEl.replaceChildren(img);
+  } else {
+    containerEl.textContent = fallbackText;
+  }
+}
+
+function updateHeaderBadges() {
+  const navCount = $('#nav-leads-count');
+  if (navCount) {
+    navCount.textContent = String(leads.length);
+    navCount.hidden = leads.length === 0;
+  }
+  const convCount = getInboxGroups().length;
+  const navInbox = $('#nav-inbox-count');
+  if (navInbox) {
+    navInbox.textContent = String(convCount);
+    navInbox.hidden = convCount === 0;
+  }
+  const notifications = buildNotifications();
+  const unreadCount = notifications.filter(n => n.unread).length;
+  const badgeCount = unreadCount || notifications.length;
+  const bellDot = $('#bell-dot');
+  if (bellDot) {
+    bellDot.hidden = badgeCount === 0;
+    bellDot.textContent = badgeCount > 9 ? '9+' : String(badgeCount);
+  }
+  if (!$('#notif-popover')?.hidden) renderNotificationsPopover();
+
+  const avatarBtn = $('#header-avatar-btn');
+  if (avatarBtn && currentUser) {
+    renderUserAvatarVisual(avatarBtn, getInitials(currentUser.name || currentUser.email));
+  }
+  const sidebarUser = $('#sidebar-user');
+  if (sidebarUser && currentUser) {
+    if (settings.avatarUrl) {
+      const img = create('img', '', 'sidebar-user-avatar');
+      img.src = settings.avatarUrl;
+      img.alt = currentUser.name || 'User';
+      sidebarUser.replaceChildren(img, document.createTextNode(currentUser.name || currentUser.email));
+    } else {
+      sidebarUser.replaceChildren(create('i'), document.createTextNode(' ' + (currentUser.name || currentUser.email)));
+    }
+  }
+  const activeTier = getActiveTier();
+  const tierLabel = activeTier.displayLabel;
+  const planTitle = $('#sidebar-plan-title');
+  const planSub = $('#sidebar-plan-sub');
+  const planCta = document.querySelector('#sidebar-plan-card .plan-cta');
+  if (planTitle) {
+    planTitle.replaceChildren(
+      planBadgeEl(activeTier.key, 30),
+      document.createTextNode(activeTier.key === 'diamond' ? 'Diamond Plan Active' : `${tierLabel} Plan`)
+    );
+    planTitle.style.cssText = 'display:flex;align-items:center;gap:8px';
+  }
+  if (planSub) {
+    planSub.textContent = activeTier.key === 'diamond'
+      ? 'Unlimited searches, leads & outreach'
+      : `${activeTier.searches} searches · ${activeTier.leads} leads · ${activeTier.emails} emails/day`;
+  }
+  if (planCta) planCta.textContent = activeTier.key === 'diamond' ? 'View Usage & Plan' : 'Upgrade Plan';
+
+  const rankModeSelect = $('#rank-mode');
+  if (rankModeSelect) {
+    const lowOpt = rankModeSelect.querySelector('option[value="low"]');
+    const shopOpt = rankModeSelect.querySelector('option[value="shopify"]');
+    if (lowOpt) lowOpt.textContent = activeTier.level < 2 ? 'Low-Ranked (Pages 3–8) [Starter+]' : 'Low-Ranked (Pages 3–8)';
+    if (shopOpt) shopOpt.textContent = activeTier.level < 3 ? 'Low-Ranked Shopify Stores [Pro+]' : 'Low-Ranked Shopify Stores';
+  }
+  const headerPersonaSel = $('#header-persona-select');
+  if (headerPersonaSel) {
+    const curP = getPersonaConfig(settings.persona).id;
+    if (headerPersonaSel.value !== curP) headerPersonaSel.value = curP;
+  }
+  const oppSelect = $('#filter-opportunity');
+  if (oppSelect) {
+    const pOpt = oppSelect.querySelector('option[value="persona-match"]');
+    if (pOpt) {
+      const { persona, addedTools } = getCurrentPersonaState();
+      pOpt.textContent = `Best Matches for ${persona.label}${addedTools.length ? ` (+${addedTools.length} Tool${addedTools.length === 1 ? '' : 's'})` : ''}`;
+    }
+  }
+}
+
+function applyEnrichmentToItem(item, found) {
+  if (found.email && !item.email) item.email = found.email;
+  if (Array.isArray(found.emails) && found.emails.length) {
+    item.emails = [...new Set([...(item.emails || []), ...found.emails])];
+  }
+  for (const fieldName of ['logoUrl', 'ogImage', 'contactPage', 'contactFormSource', 'phoneSource', 'robotsTxtUrl', 'sitemapXmlUrl', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform', 'roleTitle', 'emailStatus', 'mxHost']) {
+    if (found[fieldName] && !item[fieldName]) item[fieldName] = found[fieldName];
+  }
+  if (typeof found.mxValid === 'boolean') item.mxValid = found.mxValid;
+  if (found.emailStatus && item.emailStatus !== 'verified_active' && item.emailStatus !== 'bounced') item.emailStatus = found.emailStatus;
+  if (found.logoUrl) item.logoUrl = found.logoUrl;
+  if (found.ogImage) item.ogImage = found.ogImage;
+  if (Array.isArray(found.siteImages) && found.siteImages.length) item.siteImages = found.siteImages;
+  if (Array.isArray(found.keyLinks) && found.keyLinks.length) item.keyLinks = found.keyLinks;
+  if (Array.isArray(found.schemaTypes) && found.schemaTypes.length) item.schemaTypes = found.schemaTypes;
+  if (Array.isArray(found.ctaButtons) && found.ctaButtons.length) item.ctaButtons = found.ctaButtons;
+  if (Array.isArray(found.blockingScriptUrls) && found.blockingScriptUrls.length) item.blockingScriptUrls = found.blockingScriptUrls;
+  if (found.serverMeta && typeof found.serverMeta === 'object') item.serverMeta = found.serverMeta;
+  if (Array.isArray(found.crawledPages) && found.crawledPages.length) item.crawledPages = found.crawledPages;
+  if (typeof found.robotsTxtOk === 'boolean') item.robotsTxtOk = found.robotsTxtOk;
+  if (typeof found.sitemapXmlOk === 'boolean') item.sitemapXmlOk = found.sitemapXmlOk;
+  if (Array.isArray(found.brokenLinks)) item.brokenLinks = found.brokenLinks;
+  if (Array.isArray(found.brokenAssets)) item.brokenAssets = found.brokenAssets;
+  if (found.emailSources && typeof found.emailSources === 'object') {
+    item.emailSources = { ...(item.emailSources || {}), ...found.emailSources };
+  }
+  if (found.channelResolution && typeof found.channelResolution === 'object') {
+    const cr = found.channelResolution;
+    item.channelMeta = {
+      ...(item.channelMeta || {}),
+      listingUrl: item.channelMeta?.listingUrl || cr.listingUrl || item.source || '',
+      hasStandaloneSite: Boolean(cr.hasStandaloneSite),
+      resolvedStandaloneWebsite: cr.resolvedStandaloneWebsite || '',
+      outboundBioLinks: cr.outboundBioLinks || []
+    };
+    if (cr.resolvedStandaloneWebsite) {
+      item.website = cr.resolvedStandaloneWebsite;
+    }
+  }
+  if (found.platform && found.platform !== 'Custom / Website') {
+    item.platform = found.platform;
+  }
+  if (Array.isArray(found.techStack) && found.techStack.length) {
+    item.techStack = [...new Set([...(item.techStack || []), ...found.techStack])];
+  }
+  if (found.shopifyMeta) {
+    item.shopifyMeta = { ...(item.shopifyMeta || {}), ...found.shopifyMeta };
+  }
+  if (Array.isArray(found.shopifyProducts) && found.shopifyProducts.length) {
+    item.shopifyProducts = found.shopifyProducts;
+  }
+  if (Array.isArray(found.headings) && found.headings.length) {
+    item.headings = found.headings;
+  }
+  if (found.signals) {
+    item.signals = { ...(item.signals || {}), ...found.signals };
+  }
+  if (found.auditReport) {
+    item.auditReport = found.auditReport;
+  }
+  const savedLead = duplicate(item);
+  if (savedLead && savedLead !== item) {
+    applyEnrichmentToItem(savedLead, found);
+  }
+}
+
+function isAutoCombActive() {
+  const toggle = $('#autocomb-toggle');
+  if (toggle) return Boolean(toggle.checked);
+  return settings.autoEnrichDiscovery !== false;
+}
+
+function updateScrapeBanner() {
+  const banner = $('#scrape-banner');
+  const statusEl = $('#scrape-status');
+  const metricsEl = $('#scrape-metrics');
+  const stopBtn = $('#stop-search');
+  const bannerStopBtn = $('#banner-stop-search');
+  if (!banner || !statusEl || !metricsEl) return;
+
+  const scanningWebsites = results.filter(item => item.scanning).length;
+  const pendingWebsites = results.filter(item => item.website && !item.email && !item.scanned && !item.scanning).length;
+  const activeEnrichment = scanningWebsites > 0 || (isAutoCombActive() && (streamActive || activeWorkers > 0) && pendingWebsites > 0);
+  const isWorking = streamActive || activeEnrichment;
+
+  if (stopBtn) stopBtn.hidden = !isWorking;
+  if (bannerStopBtn) bannerStopBtn.hidden = !isWorking;
+  if (!results.length && !streamActive) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  banner.classList.toggle('done', !isWorking);
+
+  const emailsFound = results.filter(item => item.email).length;
+  const shopifyFound = results.filter(item => item.platform === 'Shopify').length;
+  const socialsFound = results.filter(item => item.facebook || item.instagram || item.twitter || item.linkedin).length;
+
+  if (streamActive) {
+    statusEl.textContent = currentScrapeStep || 'Scraping businesses in real time…';
+  } else if (activeEnrichment) {
+    statusEl.textContent = `Auto-combing business websites for emails, MX status & tech stack (${scanningWebsites + pendingWebsites} remaining)…`;
+  } else {
+    statusEl.textContent = `Scrape & auto-comb complete — ${results.length} businesses discovered (${emailsFound} with email).`;
+  }
+
+  metricsEl.textContent = `${results.length} scraped · ${shopifyFound} Shopify · ${emailsFound} email${emailsFound === 1 ? '' : 's'} · ${socialsFound} social${socialsFound === 1 ? '' : 's'}`;
+}
+
+async function enrichItemEmail(item, triggerButton) {
+  if (!item.website) return;
+  if (triggerButton) {
+    triggerButton.disabled = true;
+    triggerButton.textContent = 'Combing…';
+  }
+  try {
+    const found = await api('/api/enrich', { website: item.website });
+    item.scanned = true;
+    applyEnrichmentToItem(item, found);
+    const savedMatch = duplicate(item);
+    if (savedMatch && savedMatch !== item) applyEnrichmentToItem(savedMatch, found);
+    persist();
+    if (results.length) {
+      renderResults();
+      scheduleDiscoveryPersist(true);
+    }
+    if (found.email || found.aboutSummary) {
+      report(`Combed ${item.name}'s website: ${found.email ? 'found ' + found.email : 'extracted website insights'}.`);
+    } else {
+      report(`Scanned ${item.name}'s website; no public email address listed.`, true);
+      if (triggerButton) triggerButton.textContent = 'Scanned';
+    }
+  } catch (error) {
+    item.scanned = true;
+    report(error.message, true);
+    if (triggerButton) {
+      triggerButton.disabled = false;
+      triggerButton.textContent = 'Comb site';
+    }
+  }
+}
+
+let activeWorkers = 0;
+function triggerEnrichmentWorkers(generation) {
+  if (!isAutoCombActive()) return;
+  const maxWorkers = 5;
+  while (activeWorkers < maxWorkers && generation === searchGeneration) {
+    const nextItem = results.find(item => item.website && !item.email && !item.scanned && !item.scanning);
+    if (!nextItem) break;
+    activeWorkers++;
+    nextItem.scanning = true;
+    renderResults();
+    updateScrapeBanner();
+    (async () => {
+      try {
+        const found = await api('/api/enrich', { website: nextItem.website });
+        if (generation !== searchGeneration) return;
+        applyEnrichmentToItem(nextItem, found);
+        const savedLead = duplicate(nextItem);
+        if (savedLead) {
+          if (savedLead !== nextItem) applyEnrichmentToItem(savedLead, found);
+          scheduleAutoPersist(false);
+        }
+      } catch {
+        // Ignore individual timeouts
+      } finally {
+        nextItem.scanning = false;
+        nextItem.scanned = true;
+        activeWorkers--;
+        if (generation === searchGeneration) {
+          renderResults();
+          updateScrapeBanner();
+          scheduleDiscoveryPersist(false);
+          triggerEnrichmentWorkers(generation);
+        }
+      }
+    })();
+  }
+}
+
+function openBusinessPage(item) {
+  let saved = duplicate(item);
+  if (!saved) {
+    const copy = { ...item, id: item.id || crypto.randomUUID(), savedAt: Date.now(), threads: [] };
+    delete copy.scanning;
+    delete copy.scanned;
+    leads.unshift(copy);
+    persist();
+    saved = copy;
+  }
+  activeBusinessId = saved.id;
+  dossierTab = 'overview';
+  location.hash = '#business';
+  renderBusinessPage();
+}
+
+function jumpToLeadsFilter(statusValue = '') {
+  const select = $('#filter-status');
+  if (select) select.value = statusValue;
+  location.hash = '#leads';
+  renderLeads();
+}
+
+/* ---------------- DASHBOARD (Figma Desktop Dashboard & Mobile Home) ---------------- */
+function buildActivitySvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 540 185');
+  svg.setAttribute('class', 'chart-svg');
+
+  const days = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    days.push({
+      key: d.toLocaleDateString('en-CA'),
+      label: d.toLocaleDateString('en-US', { weekday: 'short' }),
+      leads: 0,
+      emails: 0
+    });
+  }
+  for (const l of leads) {
+    const dayKey = l.savedAt ? new Date(l.savedAt).toLocaleDateString('en-CA') : days[6].key;
+    const slot = days.find(d => d.key === dayKey) || days[6];
+    slot.leads++;
+    for (const t of l.threads || []) {
+      const tKey = t.time ? new Date(t.time).toLocaleDateString('en-CA') : days[6].key;
+      const tSlot = days.find(d => d.key === tKey);
+      if (tSlot) tSlot.emails++;
+    }
+  }
+  const rawMax = Math.max(3, ...days.map(d => Math.max(d.leads, d.emails)));
+  const maxVal = Math.ceil(rawMax / 3) * 3;
+
+  for (let g = 0; g <= 3; g++) {
+    const y = 20 + (g * 38);
+    const val = Math.round(maxVal * (1 - g / 3));
+    const yLbl = document.createElementNS(ns, 'text');
+    yLbl.setAttribute('x', '28');
+    yLbl.setAttribute('y', String(y + 4));
+    yLbl.setAttribute('text-anchor', 'end');
+    yLbl.setAttribute('fill', '#839a9e');
+    yLbl.setAttribute('font-size', '11');
+    yLbl.textContent = String(val);
+    svg.append(yLbl);
+
+    const line = document.createElementNS(ns, 'line');
+    line.setAttribute('x1', '38'); line.setAttribute('x2', '522');
+    line.setAttribute('y1', String(y)); line.setAttribute('y2', String(y));
+    line.setAttribute('stroke', '#ebf2f0'); line.setAttribute('stroke-width', '1');
+    svg.append(line);
+  }
+
+  const ptsLeads = days.map((d, idx) => {
+    const x = 52 + idx * 76;
+    const y = 134 - Math.round((d.leads / maxVal) * 114);
+    return `${x},${y}`;
+  }).join(' ');
+  const ptsEmails = days.map((d, idx) => {
+    const x = 52 + idx * 76;
+    const y = 134 - Math.round((d.emails / maxVal) * 114);
+    return `${x},${y}`;
+  }).join(' ');
+
+  const polyLeads = document.createElementNS(ns, 'polyline');
+  polyLeads.setAttribute('fill', 'none');
+  polyLeads.setAttribute('stroke', '#059669');
+  polyLeads.setAttribute('stroke-width', '2.8');
+  polyLeads.setAttribute('stroke-linecap', 'round');
+  polyLeads.setAttribute('stroke-linejoin', 'round');
+  polyLeads.setAttribute('points', ptsLeads);
+
+  const polyEmails = document.createElementNS(ns, 'polyline');
+  polyEmails.setAttribute('fill', 'none');
+  polyEmails.setAttribute('stroke', '#6ee7b7');
+  polyEmails.setAttribute('stroke-width', '2.4');
+  polyEmails.setAttribute('stroke-linecap', 'round');
+  polyEmails.setAttribute('stroke-linejoin', 'round');
+  polyEmails.setAttribute('points', ptsEmails);
+
+  svg.append(polyEmails, polyLeads);
+
+  days.forEach((d, idx) => {
+    const x = 52 + idx * 76;
+    const txt = document.createElementNS(ns, 'text');
+    txt.setAttribute('x', String(x));
+    txt.setAttribute('y', '166');
+    txt.setAttribute('text-anchor', 'middle');
+    txt.setAttribute('fill', '#647b80');
+    txt.setAttribute('font-size', '11.5');
+    txt.textContent = d.label;
+    svg.append(txt);
+  });
+  return svg;
+}
+
+function buildDonutSvg(segments) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 120 120');
+  svg.setAttribute('width', '124');
+  svg.setAttribute('height', '124');
+  const total = Math.max(1, segments.reduce((s, x) => s + x.count, 0));
+  const r = 42;
+  const circ = 2 * Math.PI * r;
+  let offset = 0;
+
+  segments.forEach(seg => {
+    const len = (seg.count / total) * circ;
+    const circle = document.createElementNS(ns, 'circle');
+    circle.setAttribute('cx', '60');
+    circle.setAttribute('cy', '60');
+    circle.setAttribute('r', String(r));
+    circle.setAttribute('fill', 'none');
+    circle.setAttribute('stroke', seg.color);
+    circle.setAttribute('stroke-width', '20');
+    circle.setAttribute('stroke-dasharray', `${len} ${circ - len}`);
+    circle.setAttribute('stroke-dashoffset', String(-offset));
+    circle.setAttribute('transform', 'rotate(-90 60 60)');
+    svg.append(circle);
+    offset += len;
+  });
+  return svg;
+}
+
+function renderDashboard() {
+  const container = $('#dashboard-content');
+  if (!container) return;
+
+  const firstName = (currentUser?.name || settings.senderName || 'there').split(/\s+/)[0];
+  const tierLabel = currentUser?.usage?.label || 'Basic';
+  const usage = currentUser?.usage || {};
+  const searchesLeft = usage.dailySearchLimit == null
+    ? 'Unlimited searches'
+    : `${Math.max(0, usage.dailySearchLimit - (usage.searchesToday || 0))} searches left today`;
+  const emailsSent = leads.reduce((sum, l) => sum + (l.threads?.length || 0), 0);
+  const repliedCount = leads.filter(l => l.replied || l.classification === 'interested').length;
+  const contactedCount = leads.filter(l => (l.threads?.length || 0) > 0).length;
+  const responseRate = contactedCount ? Math.round((repliedCount / contactedCount) * 100) : 0;
+  const withEmailCount = leads.filter(l => l.email).length;
+
+  // --- Mobile Home Layout (matches mobile-home.png on <= 640px) ---
+  const mobWrap = create('div', '', 'mobile-home-wrap');
+  const mobHero = create('div', '', 'mob-hero');
+  mobHero.append(
+    create('h1', `Hello, ${firstName}`),
+    create('p', "Let's find new business opportunities today.")
+  );
+  const planGlass = create('div', '', 'mob-plan-glass');
+  const planLeft = create('div', '', 'mob-plan-left');
+  const planIco = create('div', '', 'mob-plan-ico');
+  planIco.style.background = 'transparent';
+  planIco.append(planBadgeEl(getActiveTier().key, 38));
+  const planText = create('div');
+  planText.append(create('strong', `${tierLabel} Plan`), create('div', searchesLeft, 'small'));
+  planText.lastChild.style.color = '#bfe0d8';
+  planLeft.append(planIco, planText);
+  const planChev = iconEl('chevronRight', 18);
+  planGlass.append(planLeft, planChev);
+  planGlass.onclick = () => { location.hash = '#profile'; };
+  mobHero.append(planGlass);
+
+  const mobSheet = create('div', '', 'mob-sheet');
+  const mobKpis = create('div', '', 'mob-kpi-grid');
+  const addMobKpi = (icoName, val, lbl, hash) => {
+    const tile = create('div', '', 'mob-kpi');
+    const ic = create('div', '', 'kpi-ico');
+    ic.style.marginBottom = '4px';
+    ic.append(iconEl(icoName, 20));
+    tile.append(ic, create('strong', String(val)), create('small', lbl));
+    tile.onclick = () => { location.hash = hash; };
+    mobKpis.append(tile);
+  };
+  addMobKpi('users', leads.length, 'Total Leads', '#leads');
+  addMobKpi('building', results.length || withEmailCount, results.length ? 'Found Businesses' : 'With Email', '#discover');
+  addMobKpi('mail', emailsSent, 'Emails Sent', '#inbox');
+  addMobKpi('checkCircle', `${responseRate}%`, 'Response Rate', '#inbox');
+
+  const ctaBanner = create('div', '', 'mob-cta-banner');
+  const ctaCopy = create('div');
+  ctaCopy.append(create('strong', 'Find Businesses'), create('small', 'Search Bing Maps & Shopify stores'));
+  const ctaBtn = create('div', '', 'mob-cta-btn');
+  ctaBtn.append(iconEl('search', 20));
+  ctaBanner.append(ctaCopy, ctaBtn);
+  ctaBanner.onclick = () => { location.hash = '#discover'; };
+
+  const mobQuickHead = create('h2', 'Quick Actions');
+  const mobQuick = create('div', '', 'mob-quick-grid');
+  const addQuick = (icoName, label, hash) => {
+    const t = create('div', '', 'mob-quick-tile');
+    const sp = create('span'); sp.append(iconEl(icoName, 17));
+    t.append(sp, document.createTextNode(label));
+    t.onclick = () => { location.hash = hash; };
+    mobQuick.append(t);
+  };
+  addQuick('bookmark', 'Saved Leads', '#leads');
+  addQuick('send', 'Broadcast', '#broadcast');
+  addQuick('mail', 'Inbox', '#inbox');
+  addQuick('settings', 'Settings', '#settings');
+
+  mobSheet.append(mobKpis, ctaBanner, mobQuickHead, mobQuick);
+  mobWrap.append(mobHero, mobSheet);
+
+  // --- Desktop Dashboard Layout (matches desktop-dashboard.png) ---
+  const deskWrap = create('div', '', 'desktop-dash-only');
+  const headerBar = create('div', '', 'heading section-title');
+  const titleWrap = create('div');
+  titleWrap.append(
+    create('h1', `Welcome back, ${firstName}!`),
+    create('p', "Here's what's happening with your Job Hunta outreach workspace today.")
+  );
+  const rightActions = create('div', '', 'actions');
+  const tierPill = create('span', '', 'pill');
+  tierPill.append(planBadgeEl(getActiveTier().key, 22), document.createTextNode(`${tierLabel} Plan`));
+  rightActions.append(
+    tierPill,
+    btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; })
+  );
+  headerBar.append(titleWrap, rightActions);
+
+  const kpiGrid = create('div', '', 'kpi-grid');
+  const makeKpi = (icoName, value, label, trend, targetStatus) => {
+    const card = create('article', '', 'surface kpi-card');
+    const ico = create('div', '', 'kpi-ico');
+    ico.append(iconEl(icoName, 24));
+    const foot = create('div', '', 'kpi-foot-row');
+    foot.append(create('small', label), create('span', trend, 'kpi-trend'));
+    card.append(ico, create('strong', String(value)), foot);
+    card.onclick = () => jumpToLeadsFilter(targetStatus);
+    return card;
+  };
+  kpiGrid.append(
+    makeKpi('users', leads.length, 'Total Leads', `${withEmailCount} verified`, ''),
+    makeKpi('building', results.length || withEmailCount, results.length ? 'Businesses Found' : 'Leads With Email', 'Inspect →', 'New'),
+    makeKpi('mail', emailsSent, 'Emails Sent', `${contactedCount} threads`, 'Contacted'),
+    makeKpi('checkCircle', `${responseRate}%`, 'Response Rate', `${repliedCount} replied`, 'Replied')
+  );
+
+  const midRow = create('div', '', 'dash-mid');
+  const activityCard = create('article', '', 'surface card-pad');
+  const actHead = create('div', '', 'heading');
+  actHead.style.margin = '0';
+  const legend = create('div', '', 'legend');
+  const legLeads = create('span'); legLeads.innerHTML = '<i style="background:#059669"></i>Leads';
+  const legEmails = create('span'); legEmails.innerHTML = '<i style="background:#6ee7b7"></i>Emails';
+  legend.append(legLeads, legEmails);
+  actHead.append(create('h2', 'Lead Activity'), legend);
+  activityCard.append(actHead, buildActivitySvg());
+
+  const priorityCard = create('article', '', 'surface card-pad');
+  priorityCard.append(create('h2', 'Priority Actions'));
+  const dueLeads = leads.filter(l => leadStatus(l) === 'Follow-up due');
+  const repliedLeads = leads.filter(l => leadStatus(l) === 'Replied' || leadStatus(l) === 'Interested');
+  const missingEmailLeads = leads.filter(l => !l.email && l.website);
+
+  const addActionRow = (title, meta, rightLabel, handler) => {
+    const item = create('div', '', 'priority-row');
+    const left = create('div', '', 'priority-left');
+    const textWrap = create('div');
+    textWrap.append(create('h4', title), create('p', meta));
+    left.append(create('span', '', 'priority-dot'), textWrap);
+    item.append(left, create('span', rightLabel, 'priority-time'));
+    item.onclick = handler;
+    priorityCard.append(item);
+  };
+  addActionRow(`Follow up with ${dueLeads.length} due lead${dueLeads.length === 1 ? '' : 's'}`, 'Scheduled reminders', 'Today', () => jumpToLeadsFilter('Follow-up due'));
+  addActionRow(`Review ${repliedLeads.length} warm response${repliedLeads.length === 1 ? '' : 's'}`, 'Outreach inbox', 'Inbox', () => { location.hash = '#inbox'; });
+  addActionRow(`Comb ${missingEmailLeads.length} website${missingEmailLeads.length === 1 ? '' : 's'} for emails`, 'Auto-enrichment queue', 'Run', () => { location.hash = '#leads'; enrichMissingEmails(); });
+  addActionRow('Daily quota & tier usage', `${usage.searchesToday || 0} searches used today`, tierLabel, () => { location.hash = '#profile'; });
+
+  midRow.append(activityCard, priorityCard);
+
+  const botRow = create('div', '', 'dash-bot');
+  const sourceCard = create('article', '', 'surface card-pad');
+  sourceCard.append(create('h2', 'Source Breakdown'));
+  const bingCount = leads.filter(l => (l.source || '').includes('bing.com')).length;
+  const shopifyCount = leads.filter(l => l.platform === 'Shopify').length;
+  const osmCount = leads.filter(l => (l.source || '').includes('openstreetmap')).length;
+  const otherCount = Math.max(0, leads.length - bingCount - shopifyCount - osmCount);
+  const segs = [
+    { label: 'Bing Maps', count: bingCount, color: '#064e3b' },
+    { label: 'Shopify Stores', count: shopifyCount, color: '#059669' },
+    { label: 'OpenStreetMap', count: osmCount, color: '#60a5fa' },
+    { label: 'CSV / Direct', count: otherCount || (leads.length === 0 ? 1 : 0), color: '#cbd5e1' }
+  ];
+  const totalForPct = Math.max(1, segs.reduce((s, x) => s + x.count, 0));
+  const donutWrap = create('div', '', 'donut-wrap');
+  const donutList = create('div', '', 'donut-list');
+  segs.forEach(s => {
+    const r = create('div', '', 'donut-row');
+    const lbl = create('span');
+    const dot = create('i'); dot.style.background = s.color;
+    lbl.append(dot, document.createTextNode(s.label));
+    r.append(lbl, create('strong', `${Math.round((s.count / totalForPct) * 100)}%`));
+    donutList.append(r);
+  });
+  donutWrap.append(buildDonutSvg(segs), donutList);
+  sourceCard.append(donutWrap);
+
+  const recentCard = create('article', '', 'surface card-pad');
+  const recHead = create('div', '', 'heading');
+  recHead.style.margin = '0';
+  recHead.append(create('h2', 'Recent Leads'), button('View All →', () => { location.hash = '#leads'; }, 'link-btn'));
+  recentCard.append(recHead);
+  if (leads.length) {
+    for (const l of leads.slice(0, 4)) {
+      const item = create('div', '', 'biz-mini');
+      const left = create('div', '', 'biz-mini-left');
+      const info = create('div');
+      info.append(create('h4', l.name), create('p', [l.industry, l.city].filter(Boolean).join(' · ') || 'Saved business'));
+      left.append(makeAvatar(l), info);
+      item.append(left, create('span', leadStatus(l), statusPillClass(leadStatus(l))));
+      item.onclick = () => openBusinessPage(l);
+      recentCard.append(item);
+    }
+  } else {
+    recentCard.append(empty('search', 'No saved leads yet', 'Search Bing Maps or inspect a Shopify URL to start building your pipeline.'));
+  }
+  botRow.append(sourceCard, recentCard);
+
+  deskWrap.append(headerBar, kpiGrid, midRow, botRow);
+  container.replaceChildren(mobWrap, deskWrap, renderActionQueue());
+}
+
+function renderActionQueue() {
+  const queue = create('section', '', 'surface outreach-queue');
+  const heading = create('div', '', 'outreach-queue-head');
+  heading.append(create('h2', 'Outreach Action Queue'), button('New Matches', openRecurringDiscovery, true));
+  queue.append(heading);
+  const items = [];
+  for (const group of getInboxGroups()) {
+    const last = group.messages.at(-1);
+    if (last?.kind !== 'reply' || last.sent || blocked(group.email)) continue;
+    items.push({ lead: group.lead, reason: 'Reply awaiting response', label: 'Review reply', action: () => {
+      selectedInboxKey = group.key;
+      mobileInboxView = 'thread';
+      location.hash = '#inbox';
+      renderInbox();
+    } });
+  }
+  for (const lead of leads) {
+    if (leadStatus(lead) !== 'Follow-up due' || blocked(lead.email)) continue;
+    const conversation = (lead.threads || []).filter(item => item.mailbox === account.mailbox)
+      .sort((a, b) => b.time - a.time)[0];
+    items.push({ lead, reason: `Follow-up due · ${lead.due}`, label: 'Open follow-up draft', action: () => {
+      if (!conversation) return compose(lead);
+      api('/api/thread', { id: conversation.id, mailbox: conversation.mailbox }).then(thread => {
+        const parent = thread.findLast(message => ['sent', 'reply'].includes(message.kind));
+        if (parent) compose(lead, conversation, parent, { onSent: () => { lead.due = ''; } });
+        else report('No message is available for this follow-up.', true);
+      }).catch(error => report(error.message, true));
+    } });
+  }
+  for (const enrollment of settings.sequences || []) {
+    if (enrollment.status !== 'active' || enrollment.nextDueAt > Date.now()) continue;
+    const lead = leads.find(item => item.id === enrollment.leadId);
+    if (!lead || lead.replied || blocked(lead.email) || ['interested', 'bounced', 'unsubscribe', 'declined'].includes(lead.classification)) continue;
+    items.push({ lead, reason: 'Sequence touchpoint due', label: 'Open sequence queue', action: () => {
+      campaignView = 'sequences';
+      location.hash = '#broadcast';
+      renderBroadcast();
+    } });
+  }
+  for (const lead of leads) {
+    if (lead.replied || lead.threads?.length || ['unsubscribe', 'bounced', 'declined'].includes(lead.classification) || blocked(lead.email)) continue;
+    if (lead.email) items.push({ lead, reason: 'Public email available', label: 'Open first-touch draft', action: () => compose(lead, null, null,
+      lead.aiBrief?.pitchBody ? { subject: lead.aiBrief.pitchSubject, body: lead.aiBrief.pitchBody } : null) });
+    else if (lead.website) items.push({ lead, reason: 'Missing email address', label: 'Find contact', action: event => enrichItemEmail(lead, event.currentTarget) });
+  }
+  const list = create('div', '', 'stack');
+  function showItems(limit) {
+    list.replaceChildren();
+    for (const item of items.slice(0, limit)) {
+      const row = create('div', '', 'outreach-queue-row');
+      const copy = create('div');
+      copy.append(create('strong', item.lead.name), create('p', item.reason, 'small'));
+      row.append(copy, button(item.label, item.action, true));
+      list.append(row);
+    }
+    if (items.length > limit) list.append(button(`Show ${Math.min(20, items.length - limit)} more`, () => showItems(limit + 20), true));
+    if (!items.length) list.append(create('p', 'No outreach actions are due.', 'small'));
+  }
+  showItems(4);
+  queue.append(list);
+  const activity = Object.values(settings.inboxMetrics || {});
+  const sent = activity.filter(item => Number.isFinite(item.responseMs));
+  const suggestions = activity.filter(item => item.suggested);
+  if (sent.length || suggestions.length) {
+    const minutes = sent.length ? Math.round(sent.reduce((sum, item) => sum + item.responseMs, 0) / sent.length / 60000) : null;
+    const draftCount = suggestions.filter(item => item.used).length;
+    queue.append(create('p', [
+      minutes === null ? '' : `Average reply time: ${minutes} min across ${sent.length} replies`,
+      suggestions.length ? `Copilot drafts sent: ${draftCount} of ${suggestions.length} suggested` : ''
+    ].filter(Boolean).join(' · '), 'small'));
+  }
+  return queue;
+}
+
+function recordInboxActivity(key, update) {
+  const metrics = settings.inboxMetrics ||= {};
+  metrics[key] = { ...metrics[key], ...update };
+  const keys = Object.keys(metrics);
+  for (const oldKey of keys.slice(0, Math.max(0, keys.length - 200))) delete metrics[oldKey];
+}
+
+let researchView = 'progress'; // 'batches' | 'progress' | 'drafts' | 'attention' | 'sent'
+let researchProgressStageFilter = 'all';
+let researchAttentionCategoryFilter = 'all';
+let selectedResearchBatchId = '';
+let researchPollTimer;
+let selectedAgentRunId = '';
+let agentPollTimer;
+
+function getSavedLeadFoldersSummary() {
+  const folderMap = new Map();
+  for (const l of leads) {
+    const fName = (l.folder || '').trim() || 'General / Manual';
+    const entry = folderMap.get(fName) || { name: fName, count: 0, latest: 0 };
+    entry.count++;
+    entry.latest = Math.max(entry.latest, Number(l.savedAt) || 0);
+    folderMap.set(fName, entry);
+  }
+  return [...folderMap.values()].sort((a, b) => b.latest - a.latest);
+}
+
+function openResearchQueue(opts = {}) {
+  if (opts.view) researchView = opts.view;
+  if (opts.batchId !== undefined) selectedResearchBatchId = opts.batchId;
+  if (opts.stageFilter !== undefined) researchProgressStageFilter = opts.stageFilter;
+  if (location.hash === '#research') renderResearchQueue();
+  else location.hash = '#research';
+}
+
+async function openFolderResearchModal(initialFolderName = '', onStarted = null) {
+  if (!currentUser) return;
+  const folderSummaries = getSavedLeadFoldersSummary();
+  if (!leads.length || !folderSummaries.length) {
+    report('Save at least one business folder in Saved Leads before starting folder research.', true);
+    return;
+  }
+  const cfg = getResearchConfig();
+  let chosenFolder = initialFolderName && (initialFolderName === '__all__' || folderSummaries.some(f => f.name === initialFolderName))
+    ? initialFolderName
+    : folderSummaries[0].name;
+  let chosenMode = cfg.defaultMode === 'deep' ? 'deep' : 'standard';
+  let excludeTerms = cfg.defaultExcludeTerms || '';
+
+  const wrap = create('div', '', 'stack folder-intake-modal');
+  const introNote = create('p', 'Creates a point-in-time snapshot of the selected folder. Leads added to the folder later will leave this batch alone.', 'small');
+
+  const controlsGrid = create('div', '', 'grid-2');
+  const folderOptions = Object.fromEntries([
+    ...folderSummaries.map(f => [f.name, `${f.name} (${f.count} saved)`]),
+    ...(folderSummaries.length > 1 ? [['__all__', `All Saved Leads (${leads.length} total)`]] : [])
+  ]);
+  const folderPicker = selectField('Saved Leads Folder', 'folderName', folderOptions, chosenFolder);
+  const modePicker = selectField('Research Mode', 'mode', {
+    standard: 'Standard Research (Fast · 1 pass + draft)',
+    deep: 'Deep Research (Multi-run · Deep crawl + Web/Reviews + MX)'
+  }, chosenMode);
+  controlsGrid.append(folderPicker, modePicker);
+
+  const excludeField = field('Exclude terms for this batch (optional)', 'excludeTerms', excludeTerms, {
+    placeholder: 'e.g. directory, wikipedia, association, gov',
+    maxLength: 300
+  });
+
+  const previewHost = create('div', '', 'folder-preview-box');
+  const feedbackEl = create('p', '', 'small');
+  const footerActs = create('div', '', 'actions folder-intake-actions');
+  const cancelBtn = button('Cancel', () => dialog.close(), true);
+  const startBtn = btnWithIcon('sparkles', 'Start research', async () => {
+    startBtn.disabled = true;
+    feedbackEl.textContent = 'Creating folder snapshot and queuing businesses…';
+    try {
+      await workspaceWrite;
+      const res = await api('/api/research/jobs', {
+        action: 'start_folder',
+        folderName: chosenFolder,
+        mode: chosenMode,
+        excludeTerms
+      });
+      if (res.batch) {
+        const cur = Array.isArray(settings.researchBatches) ? settings.researchBatches : [];
+        settings.researchBatches = [res.batch, ...cur.filter(b => b.id !== res.batch.id)];
+      }
+      dialog.close();
+      report(`Started research batch "${res.batch?.folderName || chosenFolder}" (${res.queuedCount} queued, ${res.linkedCount} linked, ${res.skippedCount} skipped).`);
+      if (typeof onStarted === 'function') {
+        await onStarted(res.batch);
+      } else {
+        openResearchQueue({ view: 'batches', batchId: res.batch?.id || '' });
+      }
+    } catch (err) {
+      feedbackEl.textContent = err.message;
+      startBtn.disabled = false;
+    }
+  });
+  footerActs.append(cancelBtn, startBtn);
+
+  let previewReqSeq = 0;
+  async function loadPreview() {
+    const seq = ++previewReqSeq;
+    startBtn.disabled = true;
+    feedbackEl.textContent = '';
+    previewHost.replaceChildren(create('p', 'Checking folder against saved leads, active research jobs, and Gmail history…', 'small'));
+    try {
+      await workspaceWrite;
+      const { preview } = await api('/api/research/jobs', {
+        action: 'preview_folder',
+        folderName: chosenFolder,
+        mode: chosenMode,
+        excludeTerms
+      });
+      if (seq !== previewReqSeq) return;
+
+      const statsGrid = create('div', '', 'folder-preview-kpis');
+      const makeStat = (num, label, sub, toneClass) => {
+        const box = create('div', '', `folder-preview-kpi ${toneClass}`);
+        box.append(create('strong', String(num)), create('span', label));
+        if (sub) box.append(create('small', sub));
+        return box;
+      };
+      statsGrid.append(
+        makeStat(preview.willQueueCount, 'Will be queued', chosenMode === 'deep' ? 'Multi-run Deep Research' : 'Standard background run', 'tone-queue'),
+        makeStat(preview.alreadyInResearchCount, 'Already in research', 'Linked to batch (no duplicate work)', 'tone-linked'),
+        makeStat(preview.excludedOrContactedCount, 'Excluded / Contacted', [
+          preview.breakdown?.previouslyContacted ? `${preview.breakdown.previouslyContacted} contacted` : '',
+          preview.breakdown?.suppressedOrBounced ? `${preview.breakdown.suppressedOrBounced} suppressed/bounced` : '',
+          preview.breakdown?.excludedByTerms ? `${preview.breakdown.excludedByTerms} term excluded` : ''
+        ].filter(Boolean).join(' · ') || 'Skipped automatically', 'tone-skipped')
+      );
+
+      const cap = preview.capacityEstimate || {};
+      const capBanner = create('div', '', 'folder-preview-capacity');
+      const actionableTotal = preview.willQueueCount + preview.alreadyInResearchCount;
+      const drainCopy = cap.unpausedActiveJobs > 0
+        ? `Estimated drain: ~${cap.estimatedScheduledDays} scheduled day${cap.estimatedScheduledDays === 1 ? '' : 's'} at ${cap.dailyLimit}/day limit (${cap.runsToday}/${cap.dailyLimit} used today · up to ${cap.jobsPerCronTick || 4} jobs per worker tick).`
+        : `Daily capacity: ${cap.runsToday || 0}/${cap.dailyLimit || cfg.dailyLimit} used today.`;
+      capBanner.append(
+        iconEl('clock', 15),
+        create('span', drainCopy)
+      );
+
+      previewHost.replaceChildren(statsGrid, capBanner);
+      if (preview.duplicateInFolderCount > 0) {
+        previewHost.append(create('p', `Deduplicated ${preview.duplicateInFolderCount} duplicate business entry/entries inside this folder.`, 'small'));
+      }
+
+      const samplesWrap = create('div', '', 'stack');
+      if (preview.willQueueSample?.length) {
+        const det = create('details', '', 'research-findings');
+        det.append(create('summary', `Businesses to queue (${preview.willQueueCount})`));
+        const ul = create('ul', '', 'preview-sample-list');
+        for (const item of preview.willQueueSample) {
+          ul.append(create('li', [item.name, item.city, item.website].filter(Boolean).join(' · ')));
+        }
+        if (preview.willQueueCount > preview.willQueueSample.length) {
+          ul.append(create('li', `+ ${preview.willQueueCount - preview.willQueueSample.length} more…`));
+        }
+        det.append(ul);
+        samplesWrap.append(det);
+      }
+      if (preview.alreadyInResearchSample?.length) {
+        const det = create('details', '', 'research-findings');
+        det.append(create('summary', `Existing jobs linked to batch (${preview.alreadyInResearchCount})`));
+        const ul = create('ul', '', 'preview-sample-list');
+        for (const item of preview.alreadyInResearchSample) {
+          ul.append(create('li', `${item.name}${item.city ? ` (${item.city})` : ''} — currently ${item.stage}`));
+        }
+        det.append(ul);
+        samplesWrap.append(det);
+      }
+      if (preview.excludedSample?.length) {
+        const det = create('details', '', 'research-findings');
+        det.append(create('summary', `Excluded or previously contacted (${preview.excludedOrContactedCount})`));
+        const ul = create('ul', '', 'preview-sample-list');
+        for (const item of preview.excludedSample) {
+          ul.append(create('li', `${item.name}${item.city ? ` (${item.city})` : ''} — ${item.reason}`));
+        }
+        det.append(ul);
+        samplesWrap.append(det);
+      }
+      if (samplesWrap.childNodes.length) previewHost.append(samplesWrap);
+
+      if (actionableTotal === 0) {
+        feedbackEl.textContent = 'All businesses in this folder were already contacted or excluded.';
+        startBtn.disabled = true;
+      } else {
+        startBtn.disabled = false;
+      }
+    } catch (err) {
+      if (seq !== previewReqSeq) return;
+      previewHost.replaceChildren(create('p', err.message, 'small'));
+      startBtn.disabled = true;
+    }
+  }
+
+  folderPicker.lastChild.onchange = () => { chosenFolder = folderPicker.lastChild.value; loadPreview(); };
+  modePicker.lastChild.onchange = () => { chosenMode = modePicker.lastChild.value; loadPreview(); };
+  let excludeTimer = null;
+  excludeField.lastChild.oninput = () => {
+    excludeTerms = excludeField.lastChild.value;
+    clearTimeout(excludeTimer);
+    excludeTimer = setTimeout(loadPreview, 350);
+  };
+
+  wrap.append(introNote, controlsGrid, excludeField, previewHost, feedbackEl, footerActs);
+  show('Research this folder', wrap);
+  await loadPreview();
+}
+
+async function renderResearchQueue() {
+  const endpoint = '/api/research/jobs';
+  const page = $('#research-content');
+  if (!page || !currentUser) return;
+  const ownerId = currentUser.id;
+  clearInterval(researchPollTimer);
+  let snapshot = '';
+  let searchValue = '';
+
+  const heading = create('header', '', 'research-header');
+  const title = create('h1', 'Research Queue');
+  title.id = 'research-title';
+  const intro = create('div', '', 'research-intro');
+  intro.append(title, create('p', 'Queue entire Saved Leads folders, monitor worker capacity, resolve items needing attention, and approve Gmail drafts.', 'small'));
+  const actions = create('div', '', 'actions');
+  heading.append(intro, actions);
+
+  const content = create('div', '', 'research-workspace');
+  const feedback = create('p', 'Loading research jobs…', 'small');
+  feedback.setAttribute('role', 'status');
+  page.replaceChildren(heading, feedback, content);
+
+  actions.append(
+    btnWithIcon('folder', 'Research this folder', () => openFolderResearchModal('', async (batch) => {
+      if (batch?.id) {
+        selectedResearchBatchId = batch.id;
+        researchView = 'batches';
+      }
+      await load();
+    })),
+    button('New Matches', openRecurringDiscovery, true),
+    btnWithIcon('settings', 'Research Settings', () => {
+      settingsTab = 'research';
+      location.hash = '#settings';
+      renderSettings();
+    }, 'btn-soft'),
+    button('Refresh', event => load(event.currentTarget), true)
+  );
+
+  async function update(input, trigger, successMsg = '') {
+    if (trigger) trigger.disabled = true;
+    try {
+      const res = await api(endpoint, input);
+      if (res?.config) {
+        settings.researchConfig = { ...getResearchConfig(), ...res.config };
+        if (currentUser?.id) localStorage.setItem(userSettingsKey(currentUser.id), JSON.stringify(settings));
+      }
+      await render();
+      if (successMsg) feedback.textContent = successMsg;
+      return res;
+    } catch (error) {
+      feedback.textContent = error.message;
+      report(error.message, true);
+      return null;
+    } finally {
+      if (trigger) trigger.disabled = false;
+    }
+  }
+
+  function canPoll() {
+    return content.isConnected && currentUser?.id === ownerId && location.hash === '#research' &&
+      !document.hidden && !dialog.open && !content.contains(document.activeElement) && !content.querySelector(':disabled');
+  }
+
+  async function render(poll = false) {
+    const payload = await api(endpoint);
+    if (!content.isConnected || currentUser?.id !== ownerId) return;
+    const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
+    const batches = Array.isArray(payload.batches) ? payload.batches : [];
+    const config = { ...defaultResearchConfig, ...(payload.config || {}) };
+    const schedule = payload.schedule || { run_time: config.runTime, time_zone: config.timeZone, last_run_on: null };
+    const capacity = payload.capacity || {
+      dailyLimit: config.dailyLimit,
+      runsToday: 0,
+      remainingToday: config.dailyLimit,
+      paused: config.paused,
+      jobsPerCronTick: 4,
+      unpausedActiveJobs: jobs.filter(j => ['queued', 'evidence'].includes(j.stage)).length,
+      pausedActiveJobs: 0,
+      estimatedScheduledDays: 0,
+      estimatedWorkerTicks: 0,
+      nextWindowLabel: ''
+    };
+    settings.researchConfig = config;
+    if (selectedResearchBatchId && !batches.some(b => b.id === selectedResearchBatchId)) {
+      selectedResearchBatchId = '';
+    }
+
+    const nextSnapshot = JSON.stringify([jobs, batches, config, capacity, jobs.map(job => Date.parse(job.lease_until) > Date.now())]);
+    if (poll && (!canPoll() || nextSnapshot === snapshot)) return;
+    snapshot = nextSnapshot;
+    feedback.textContent = '';
+
+    const clock = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: config.timeZone || schedule.time_zone || 'UTC' });
+    const formatTs = ts => {
+      const ms = typeof ts === 'number' ? ts : Date.parse(ts || '');
+      return Number.isFinite(ms) ? clock.format(ms) : '—';
+    };
+
+    const selectedBatch = selectedResearchBatchId ? batches.find(b => b.id === selectedResearchBatchId) : null;
+    const selectedBatchFingerprints = selectedBatch
+      ? new Set((selectedBatch.items || []).filter(i => i.intakeState !== 'skipped').map(i => i.fingerprint))
+      : null;
+    const scopedJobs = selectedBatchFingerprints
+      ? jobs.filter(j => selectedBatchFingerprints.has(j.fingerprint))
+      : jobs;
+
+    // 1. Top 5 KPI Metrics — Explicitly keeping "Research complete" and "Emails sent" separate!
+    const inQueueCount = scopedJobs.filter(j => ['queued', 'evidence'].includes(j.stage)).length;
+    const readyCount = scopedJobs.filter(j => j.stage === 'ready').length;
+    const sentCount = scopedJobs.filter(j => j.stage === 'sent').length;
+    const researchCompleteCount = readyCount + sentCount;
+    const attentionCount = scopedJobs.filter(j => ['review', 'failed'].includes(j.stage)).length;
+
+    const metrics = create('div', '', 'research-metrics research-metrics-5');
+    for (const [key, val, label, sub, icon, tone, onClick] of [
+      ['active', inQueueCount, 'In queue', capacity.pausedActiveJobs ? `${capacity.pausedActiveJobs} paused` : 'Waiting or collecting sources', 'clock', 'active', () => { researchView = 'progress'; researchProgressStageFilter = 'active'; render(); }],
+      ['complete', researchCompleteCount, 'Research complete', `${readyCount} unsent · ${sentCount} sent`, 'checkCircle', 'ready', () => { researchView = 'progress'; researchProgressStageFilter = 'complete'; render(); }],
+      ['ready', readyCount, 'Drafts to review', 'Awaiting Gmail approval', 'mail', 'ready', () => { researchView = 'drafts'; render(); }],
+      ['attention', attentionCount, 'Needs attention', 'Contact, angle, or retry needed', 'alertCircle', 'review', () => { researchView = 'attention'; render(); }],
+      ['sent', sentCount, 'Emails sent', 'Confirmed Gmail threads', 'send', 'sent', () => { researchView = 'sent'; render(); }]
+    ]) {
+      const metric = create('button', '', `surface research-metric research-${tone} clickable-metric`);
+      metric.type = 'button';
+      metric.dataset.metric = key;
+      const mark = create('span', '', 'research-metric-icon');
+      mark.append(iconEl(icon, 17));
+      metric.append(mark, create('strong', String(val)), create('span', label), create('small', sub, 'research-metric-sub'));
+      metric.onclick = onClick;
+      metrics.append(metric);
+    }
+
+    // 2. Daily Capacity, Worker Pace & Drain Estimate Banner
+    const capBar = create('section', '', 'surface research-capacity-bar');
+    const capLeft = create('div', '', 'research-capacity-info');
+    const usedPct = Math.min(100, Math.round(((capacity.runsToday || 0) / Math.max(1, capacity.dailyLimit || 20)) * 100));
+    const capTitleRow = create('div', '', 'research-capacity-head');
+    capTitleRow.append(
+      create('strong', `Today's Capacity: ${capacity.runsToday} of ${capacity.dailyLimit} businesses researched`),
+      create('span', config.paused ? 'Paused' : `${capacity.remainingToday} left today`, config.paused ? 'pill wait' : (capacity.remainingToday === 0 ? 'pill warn' : 'pill'))
+    );
+    const meterTrack = create('div', '', 'research-meter-track');
+    const meterFill = create('div', '', 'research-meter-fill');
+    meterFill.style.width = `${usedPct}%`;
+    meterTrack.append(meterFill);
+
+    const drainSummary = capacity.unpausedActiveJobs > 0
+      ? `Drain estimate: ~${capacity.estimatedScheduledDays} scheduled day${capacity.estimatedScheduledDays === 1 ? '' : 's'} for ${capacity.unpausedActiveJobs} queued business${capacity.unpausedActiveJobs === 1 ? '' : 'es'} (~${capacity.estimatedWorkerTicks} worker tick${capacity.estimatedWorkerTicks === 1 ? '' : 's'} at up to ${capacity.jobsPerCronTick || 4} jobs/invocation${capacity.deepActiveJobs ? ` · ${capacity.deepActiveJobs} Deep multi-run` : ''}).`
+      : 'No active backlog waiting to drain.';
+    capLeft.append(
+      capTitleRow,
+      meterTrack,
+      create('p', `${drainSummary} ${capacity.nextWindowLabel || ''}`.trim(), 'small')
+    );
+
+    const capRight = create('div', '', 'actions research-capacity-actions');
+    capRight.append(
+      button(config.paused ? 'Resume Worker' : 'Pause Worker', ev =>
+        update({ action: 'save_config', paused: !config.paused }, ev.currentTarget, config.paused ? 'Research worker resumed.' : 'Research worker paused.'),
+        config.paused ? '' : 'btn-soft'),
+      button('Limits & Pacing', () => {
+        settingsTab = 'research';
+        location.hash = '#settings';
+        renderSettings();
+      }, true)
+    );
+    capBar.append(capLeft, capRight);
+
+    // 3. Sidebar ("Add to queue" with BOTH Research this folder + Queue a single business + Schedule & Pacing summary)
+    const addQueuePanel = create('div', '', 'surface research-settings stack');
+    addQueuePanel.append(create('h2', 'Add to queue'));
+
+    // 3a. Research this folder under Add to queue!
+    const folderIntakeBox = create('div', '', 'research-intake-block stack');
+    folderIntakeBox.append(
+      create('strong', 'Research a Saved Leads folder'),
+      create('p', 'Preview queued, linked, and excluded businesses and track folder-wide progress.', 'small')
+    );
+    const folderSummaries = getSavedLeadFoldersSummary();
+    if (folderSummaries.length) {
+      const fSelect = selectField('Folder', 'intake-folder', Object.fromEntries([
+        ...folderSummaries.map(f => [f.name, `${f.name} (${f.count})`]),
+        ...(folderSummaries.length > 1 ? [['__all__', `All Saved Leads (${leads.length})`]] : [])
+      ]), folderSummaries[0].name);
+      const previewFolderBtn = btnWithIcon('folder', 'Research this folder', () => {
+        openFolderResearchModal(fSelect.lastChild.value, async (batch) => {
+          if (batch?.id) {
+            selectedResearchBatchId = batch.id;
+            researchView = 'batches';
+          }
+          await render();
+        });
+      });
+      folderIntakeBox.append(fSelect, previewFolderBtn);
+    } else {
+      folderIntakeBox.append(
+        create('p', 'No saved folders yet. Discover and save businesses first.', 'small'),
+        button('Find Businesses', () => { location.hash = '#discover'; }, 'btn-soft')
+      );
+    }
+    addQueuePanel.append(folderIntakeBox);
+
+    // 3b. Queue an individual saved business
+    const singleForm = create('form', '', 'research-intake-block stack');
+    singleForm.append(create('strong', 'Queue a single business'));
+    const eligible = leads.filter(lead => !lead.threads?.length && !['unsubscribe', 'declined', 'bounced'].includes(lead.classification));
+    if (eligible.length) {
+      const saved = selectField('Saved business', 'research-lead', {
+        '': 'Choose a business…',
+        ...Object.fromEntries(eligible.map(lead => [lead.id, [lead.name, lead.city].filter(Boolean).join(' · ')]))
+      });
+      saved.lastChild.required = true;
+      const singleMode = selectField('Research depth', 'mode', {
+        standard: 'Standard Research',
+        deep: 'Deep Research (Multi-run)'
+      }, config.defaultMode || 'standard');
+      const submitSingle = create('button', 'Queue business');
+      submitSingle.className = 'btn-soft';
+      singleForm.append(saved, singleMode, submitSingle);
+      singleForm.onsubmit = event => {
+        event.preventDefault();
+        if (saved.lastChild.value) {
+          update({ action: 'enqueue', leadId: saved.lastChild.value, mode: singleMode.lastChild.value }, submitSingle, 'Business added to Research Queue.');
+        }
+      };
+    } else {
+      singleForm.append(
+        create('p', 'Save a business or queue one from New Matches.', 'small'),
+        button('Open New Matches', openRecurringDiscovery, true)
+      );
+    }
+    addQueuePanel.append(singleForm);
+
+    // 4. Main Multi-View Feed
+    const feed = create('section', '', 'surface research-feed');
+
+    // View Tabs Header
+    const viewTabs = create('div', '', 'research-view-tabs');
+    viewTabs.setAttribute('role', 'tablist');
+    for (const [vKey, vLabel, vCount] of [
+      ['batches', 'Folder batches', batches.length],
+      ['progress', 'Business progress', scopedJobs.length],
+      ['drafts', 'Drafts to review', readyCount],
+      ['attention', 'Needs attention', attentionCount],
+      ['sent', 'Sent mail', sentCount]
+    ]) {
+      const tabBtn = create('button', '', 'research-view-tab' + (researchView === vKey ? ' active' : ''));
+      tabBtn.type = 'button';
+      tabBtn.setAttribute('role', 'tab');
+      tabBtn.setAttribute('aria-selected', String(researchView === vKey));
+      tabBtn.append(document.createTextNode(vLabel), create('span', String(vCount), 'research-tab-badge'));
+      tabBtn.onclick = () => {
+        researchView = vKey;
+        render();
+      };
+      viewTabs.append(tabBtn);
+    }
+
+    // Toolbar (Search + Folder Batch Filter)
+    const toolbar = create('div', '', 'research-toolbar');
+    const toolbarLeft = create('div', '', 'actions');
+    if (batches.length > 0 && researchView !== 'batches') {
+      const batchFilterSelect = create('select', '', 'inline-select');
+      batchFilterSelect.setAttribute('aria-label', 'Filter by folder batch');
+      batchFilterSelect.add(new Option('All folder batches & single jobs', ''));
+      for (const b of batches) {
+        batchFilterSelect.add(new Option(`Batch: ${b.folderName} (${b.counts?.businessesQueued || 0})`, b.id));
+      }
+      batchFilterSelect.value = selectedResearchBatchId;
+      batchFilterSelect.onchange = () => {
+        selectedResearchBatchId = batchFilterSelect.value;
+        render();
+      };
+      toolbarLeft.append(batchFilterSelect);
+      if (selectedBatch) {
+        toolbarLeft.append(button('Clear batch filter', () => { selectedResearchBatchId = ''; render(); }, 'link-btn'));
+      }
+    } else {
+      const viewHeadings = {
+        batches: 'Folder batches',
+        progress: 'Business progress',
+        drafts: 'Drafts to review (Gmail approval)',
+        attention: 'Needs attention — Triage & Resolve',
+        sent: 'Sent mail'
+      };
+      toolbarLeft.append(create('h2', viewHeadings[researchView] || 'Research Queue'));
+    }
+
+    const search = create('input');
+    search.type = 'search';
+    search.value = searchValue;
+    search.placeholder = researchView === 'batches' ? 'Search folders…' : 'Search businesses, city, email…';
+    search.setAttribute('aria-label', 'Search research items');
+    toolbar.append(toolbarLeft, search);
+
+    const subBar = create('div', '', 'research-subbar');
+    const list = create('div', '', 'research-list');
+
+    function computeNextEligibleRunLabel(job, running) {
+      if (running) return 'Running right now';
+      if (['ready', 'sent', 'cancelled'].includes(job.stage)) return '—';
+      if (['review', 'failed'].includes(job.stage)) return 'Waiting for your action or retry';
+      if (job.pausedByBatch) return 'Paused (Folder batch is paused)';
+      if (config.paused) return 'Paused (Worker paused in Settings)';
+      const dueMs = Date.parse(job.next_run_at || '');
+      if (Number.isFinite(dueMs) && dueMs > Date.now() + 30000) {
+        return `Backoff until ${formatTs(dueMs)}`;
+      }
+      if (capacity.remainingToday <= 0) {
+        return `Tomorrow at ${config.runTime} (${config.timeZone}) — daily limit reached`;
+      }
+      return capacity.windowOpenNow
+        ? 'Next 5-min worker tick'
+        : `Scheduled ${config.runTime} (${config.timeZone})`;
+    }
+
+    function findOrPrepareLeadForJob(job, email) {
+      if (email) upsertLeadIntoFolder({ ...job.business, email }, job.batches?.[0]?.folderName || 'Research Queue');
+      const lead = duplicate(job.business);
+      if (lead && email && !lead.email) lead.email = email;
+      return lead;
+    }
+
+    // VIEW 1: FOLDER BATCHES
+    function renderBatchesView() {
+      subBar.hidden = true;
+      const q = norm(search.value);
+      const filteredBatches = batches.filter(b => !q || norm(b.folderName).includes(q));
+      if (!filteredBatches.length) {
+        list.replaceChildren(empty(
+          'folder',
+          batches.length ? 'No matching folder batches' : 'No folder batches yet',
+          batches.length
+            ? 'Try clearing your search query.'
+            : 'Click "Research this folder" above or inside any Saved Leads folder to research a whole folder and track batch progress.'
+        ));
+        return;
+      }
+
+      const cards = filteredBatches.map(b => {
+        const c = b.counts || {};
+        const card = create('article', '', 'research-batch-card');
+        const head = create('div', '', 'research-job-head');
+        const titleRow = create('div', '', 'actions');
+        titleRow.append(
+          iconEl('folder', 18),
+          create('h3', b.folderName),
+          create('span', b.mode === 'deep' ? 'Deep Research' : 'Standard', b.mode === 'deep' ? 'pill' : 'pill neutral'),
+          create('span', b.status === 'paused' ? 'Batch Paused' : 'Active', b.status === 'paused' ? 'pill wait' : 'research-status research-ready')
+        );
+        const batchActs = create('div', '', 'actions');
+        batchActs.append(
+          button(b.status === 'paused' ? 'Resume batch' : 'Pause batch', ev =>
+            update({ action: b.status === 'paused' ? 'resume_batch' : 'pause_batch', batchId: b.id }, ev.currentTarget,
+              b.status === 'paused' ? `Resumed "${b.folderName}".` : `Paused "${b.folderName}". Completed dossiers remain available.`),
+            b.status === 'paused' ? '' : 'btn-soft'),
+          button('Remove record', ev => {
+            update({ action: 'delete_batch', batchId: b.id }, ev.currentTarget, `Removed batch record "${b.folderName}".`);
+          }, true)
+        );
+        head.append(titleRow, batchActs);
+
+        const meta = create('p', `Snapshot started ${formatTs(b.createdAt)} · ${c.totalSnapshot || 0} total in folder snapshot · ${c.researchComplete || 0} research complete (${c.readyToReview || 0} unsent, ${c.sent || 0} sent)`, 'small');
+
+        // Exact metrics requested: Folder name, businesses queued, in progress, ready to review, sent, skipped, and failed (+ needs attention)
+        const grid = create('div', '', 'batch-stats-grid');
+        for (const [lbl, val, targetView, stageFilt] of [
+          ['Queued', c.businessesQueued || 0, 'progress', 'all'],
+          ['In progress', c.activeRemaining || 0, 'progress', 'active'],
+          ['Ready to review', c.readyToReview || 0, 'drafts', ''],
+          ['Sent', c.sent || 0, 'sent', ''],
+          ['Needs attention', c.needsAttention || 0, 'attention', ''],
+          ['Skipped', c.skipped || 0, 'progress', 'history'],
+          ['Failed', c.failed || 0, 'attention', '']
+        ]) {
+          const cell = create('button', '', 'batch-stat-cell');
+          cell.type = 'button';
+          cell.append(create('strong', String(val)), create('small', lbl));
+          cell.onclick = () => {
+            selectedResearchBatchId = b.id;
+            researchView = targetView;
+            if (stageFilt) researchProgressStageFilter = stageFilt;
+            render();
+          };
+          grid.append(cell);
+        }
+
+        const progTrack = create('div', '', 'research-meter-track');
+        const progFill = create('div', '', 'research-meter-fill');
+        progFill.style.width = `${c.completionPct || 0}%`;
+        progTrack.append(progFill);
+
+        const quickLinks = create('div', '', 'actions');
+        quickLinks.append(
+          button(`View progress (${c.businessesQueued || 0})`, () => { selectedResearchBatchId = b.id; researchView = 'progress'; researchProgressStageFilter = 'all'; render(); }, 'btn-soft'),
+          ...(c.readyToReview > 0 ? [button(`Review drafts (${c.readyToReview})`, () => { selectedResearchBatchId = b.id; researchView = 'drafts'; render(); })] : []),
+          ...((c.needsAttention + c.failed) > 0 ? [button(`Tend to issues (${c.needsAttention + c.failed})`, () => { selectedResearchBatchId = b.id; researchView = 'attention'; render(); }, 'btn-soft')] : []),
+          ...(c.sent > 0 ? [button(`View sent mail (${c.sent})`, () => { selectedResearchBatchId = b.id; researchView = 'sent'; render(); }, true)] : [])
+        );
+
+        card.append(head, meta, progTrack, grid, quickLinks);
+        return card;
+      });
+      list.replaceChildren(...cards);
+    }
+
+    // VIEW 2: BUSINESS PROGRESS
+    function renderProgressView(limit = 15) {
+      subBar.hidden = false;
+      subBar.replaceChildren();
+      const stageGroups = {
+        all: ['queued', 'evidence', 'ready', 'review', 'failed', 'sent', 'cancelled'],
+        active: ['queued', 'evidence'],
+        complete: ['ready', 'sent'],
+        ready: ['ready'],
+        attention: ['review', 'failed'],
+        sent: ['sent'],
+        history: ['cancelled']
+      };
+      for (const [grp, lbl] of [
+        ['all', 'All jobs'],
+        ['active', 'In queue / Running'],
+        ['complete', 'Research complete'],
+        ['ready', 'Unsent drafts'],
+        ['attention', 'Needs attention'],
+        ['sent', 'Emails sent'],
+        ['history', 'Skipped / Cancelled']
+      ]) {
+        const pillBtn = button(lbl, () => {
+          researchProgressStageFilter = grp;
+          renderProgressView(15);
+        }, 'secondary');
+        pillBtn.setAttribute('aria-pressed', String(researchProgressStageFilter === grp));
+        subBar.append(pillBtn);
+      }
+
+      const q = norm(search.value);
+      const allowedStages = stageGroups[researchProgressStageFilter] || stageGroups.all;
+      const filtered = scopedJobs.filter(job =>
+        allowedStages.includes(job.stage) &&
+        (!q || [job.business?.name, job.business?.city, job.business?.industry, job.dossier?.contact?.email].some(v => norm(v).includes(q)))
+      );
+
+      if (!filtered.length) {
+        list.replaceChildren(empty('search', scopedJobs.length ? 'No matching businesses' : 'Your research queue is empty',
+          scopedJobs.length ? 'Try another filter or search query.' : 'Click "Research this folder" or queue a saved business to begin.'));
+        return;
+      }
+
+      const stageNames = {
+        queued: 'Queued',
+        evidence: 'Sources collected',
+        ready: 'Research complete · Draft ready',
+        review: 'Needs attention',
+        failed: 'Failed',
+        cancelled: 'Skipped / Cancelled',
+        sent: 'Email sent'
+      };
+
+      const cards = filtered.slice(0, limit).map(job => {
+        const card = create('article', '', 'research-job');
+        const running = Date.parse(job.lease_until) > Date.now();
+        const isDeep = job.research_mode === 'deep';
+        const evPass = job.evidenceMeta?.pass || (job.dossier?.diagnostics?.passesCompleted) || (job.stage === 'queued' ? 0 : 1);
+        const targetPasses = isDeep ? 2 : 1;
+
+        const stageLabel = job.pausedByBatch && ['queued', 'evidence'].includes(job.stage)
+          ? 'Batch Paused'
+          : running && job.stage === 'queued'
+            ? (isDeep ? 'Collecting sources (Pass 1/2)' : 'Collecting sources')
+            : running && job.stage === 'evidence'
+              ? (isDeep && evPass < 2 ? 'Collecting external sources (Pass 2/2)' : 'Writing outreach draft')
+              : running && job.stage === 'ready'
+                ? 'Sending via Gmail'
+                : (job.stage === 'evidence' && isDeep && evPass < 2
+                    ? 'Pass 1/2 checkpointed'
+                    : stageNames[job.stage]);
+
+        const toneGroup = ['queued', 'evidence'].includes(job.stage) ? 'active'
+          : job.stage === 'ready' ? 'ready'
+          : job.stage === 'sent' ? 'sent'
+          : ['review', 'failed'].includes(job.stage) ? 'review'
+          : 'history';
+
+        const head = create('div', '', 'research-job-head');
+        const nameWrap = create('div', '', 'research-job-name');
+        nameWrap.append(makeAvatar(job.business), create('h3', job.business.name));
+        if (isDeep) nameWrap.append(create('span', 'Deep', 'pill'));
+        for (const b of (job.batches || []).slice(0, 2)) {
+          const bPill = create('span', b.folderName, 'pill neutral');
+          nameWrap.append(bPill);
+        }
+        head.append(nameWrap, create('span', stageLabel, `research-status research-${toneGroup}`));
+        card.append(head);
+
+        const subLine = [job.business.industry, job.business.city].filter(Boolean).join(' · ');
+        const siteLink = website(job.business.website, 'Website');
+        if (subLine || siteLink) {
+          const p = create('p', subLine + (subLine && siteLink ? ' · ' : ''), 'small');
+          if (siteLink) p.append(siteLink);
+          card.append(p);
+        }
+
+        // 4-Milestone Step Bar
+        const progress = create('ol', '', 'research-progress');
+        progress.setAttribute('aria-label', 'Research progress');
+        const sourceCount = job.dossier?.sourceCount ?? job.evidenceMeta?.sourceCount ?? 0;
+        for (const [step, label, complete] of [
+          ['queued', 'Queued', true],
+          ['evidence', isDeep ? `Sources (${Math.min(evPass, targetPasses)}/${targetPasses} runs)` : 'Sources collected', job.stage === 'evidence' || sourceCount > 0 || ['ready', 'sent'].includes(job.stage)],
+          ['ready', 'Research complete', ['ready', 'sent'].includes(job.stage)],
+          ['sent', 'Email sent', job.stage === 'sent']
+        ]) {
+          const milestone = create('li', label, complete ? 'complete' : '');
+          if (step === job.stage) milestone.setAttribute('aria-current', 'step');
+          progress.append(milestone);
+        }
+        card.append(progress);
+
+        // Structured Telemetry Strip: Current step, Source count, Last update, Next eligible run
+        const metaStrip = create('div', '', 'research-telemetry-grid');
+        const srcDetail = sourceCount > 0
+          ? `${sourceCount} source${sourceCount === 1 ? '' : 's'}${job.dossier?.diagnostics ? ` (${job.dossier.diagnostics.websiteSourcesCount || 0} site · ${job.dossier.diagnostics.externalSourcesCount || 0} web)` : ''}`
+          : (job.stage === 'queued' ? 'Pending crawl' : '0 readable sources');
+        for (const [k, v] of [
+          ['Current step', stageLabel],
+          ['Sources reviewed', srcDetail],
+          ['Last update', formatTs(job.updated_at || job.created_at)],
+          ['Next eligible run', computeNextEligibleRunLabel(job, running)]
+        ]) {
+          const item = create('div', '', 'telemetry-cell');
+          item.append(create('small', k), create('span', v));
+          metaStrip.append(item);
+        }
+        card.append(metaStrip);
+
+        // Attention / Error Callout with 1-click jump to "Needs attention"
+        if (job.attention || job.last_error) {
+          const alertBox = create('div', '', 'research-attention-callout');
+          const txt = create('div');
+          txt.append(
+            create('strong', job.attention?.label || 'Needs attention'),
+            create('p', job.attention?.headline || job.last_error, 'small')
+          );
+          alertBox.append(txt);
+          if (['review', 'failed'].includes(job.stage)) {
+            alertBox.append(button('Tend to this →', () => {
+              researchView = 'attention';
+              searchValue = job.business.name;
+              render();
+            }, 'btn-soft'));
+          }
+          card.append(alertBox);
+        }
+
+        if (job.dossier?.summary) card.append(create('p', job.dossier.summary));
+
+        // Action row
+        const actRow = create('div', '', 'actions');
+        if (job.stage === 'ready' && !running) {
+          actRow.append(button('Review & send draft →', () => {
+            researchView = 'drafts';
+            searchValue = job.business.name;
+            render();
+          }));
+        }
+        if (['queued', 'evidence'].includes(job.stage) && !running) {
+          actRow.append(
+            button('Run step now', ev => update({ action: 'run_now', fingerprint: job.fingerprint }, ev.currentTarget, `Executed research step for ${job.business.name}.`), 'btn-soft'),
+            ...(!isDeep ? [button('Switch to Deep Research', ev => update({ action: 'upgrade_deep', fingerprint: job.fingerprint }, ev.currentTarget, `Upgraded ${job.business.name} to Deep Research.`), true)] : []),
+            button('Cancel', ev => update({ action: 'cancel', fingerprint: job.fingerprint }, ev.currentTarget), true)
+          );
+        }
+        if (['failed', 'review', 'cancelled'].includes(job.stage)) {
+          actRow.append(
+            button('Retry', ev => update({ action: 'retry', fingerprint: job.fingerprint }, ev.currentTarget, `Re-queued ${job.business.name}.`), 'btn-soft'),
+            ...(!isDeep ? [button('Retry with Deep Research', ev => update({ action: 'upgrade_deep', fingerprint: job.fingerprint }, ev.currentTarget, `Queued ${job.business.name} for Deep Research.`), true)] : [])
+          );
+        }
+        if (job.stage === 'sent' && job.receipt) {
+          actRow.append(button('View sent receipt →', () => {
+            researchView = 'sent';
+            searchValue = job.business.name;
+            render();
+          }, 'btn-soft'));
+        }
+        if (actRow.childNodes.length) card.append(actRow);
+        return card;
+      });
+
+      list.replaceChildren(...cards);
+      if (filtered.length > limit) {
+        list.append(button(`Show ${Math.min(15, filtered.length - limit)} more`, () => renderProgressView(limit + 15), true));
+      }
+    }
+
+    // VIEW 3: DRAFTS TO REVIEW (Contact + Supporting Findings/Sources + Editable Email together, with Gmail approval)
+    function renderDraftsView(limit = 10) {
+      subBar.hidden = true;
+      const q = norm(search.value);
+      const drafts = scopedJobs.filter(job =>
+        job.stage === 'ready' &&
+        (!q || [job.business?.name, job.business?.city, job.dossier?.contact?.email, job.dossier?.outreach?.subject].some(v => norm(v).includes(q)))
+      );
+
+      if (!drafts.length) {
+        list.replaceChildren(empty('mail', 'No drafts waiting for review',
+          inQueueCount > 0
+            ? `${inQueueCount} business${inQueueCount === 1 ? ' is' : 'es are'} currently in the queue. Completed drafts appear here for Gmail approval.`
+            : 'Queue a Saved Leads folder or individual business to generate evidence-backed outreach drafts.'));
+        return;
+      }
+
+      const cards = drafts.slice(0, limit).map(job => {
+        const dossier = job.dossier || {};
+        const card = create('article', '', 'research-job research-draft-card');
+        const head = create('div', '', 'research-job-head');
+        const nameWrap = create('div', '', 'research-job-name');
+        nameWrap.append(makeAvatar(job.business), create('h3', job.business.name));
+        if (job.research_mode === 'deep') nameWrap.append(create('span', 'Deep Research', 'pill'));
+        for (const b of (job.batches || []).slice(0, 2)) {
+          nameWrap.append(create('span', b.folderName, 'pill neutral'));
+        }
+        head.append(nameWrap, create('span', 'Draft ready · Unsent', 'research-status research-ready'));
+        card.append(head);
+
+        // 1. Contact Block
+        const contactBox = create('div', '', 'draft-review-section');
+        const cHead = create('div', '', 'actions');
+        cHead.append(create('strong', '1. Verified Contact'));
+        if (dossier.contact?.mxValid) cHead.append(create('span', 'MX Valid', 'verify-pill verified'));
+        if (dossier.contact?.url && dossier.contact.url.startsWith('http')) {
+          const srcLink = website(dossier.contact.url, 'Contact source ↗');
+          if (srcLink) cHead.append(srcLink);
+        }
+        contactBox.append(cHead);
+        if (dossier.diagnostics?.contactExplanation) {
+          contactBox.append(create('p', dossier.diagnostics.contactExplanation, 'small'));
+        }
+
+        const candidateList = Array.isArray(dossier.candidateContacts) ? dossier.candidateContacts : [];
+        const toField = field('Recipient (To)', 'to', dossier.contact?.email || '', { type: 'email', required: true, maxLength: 254 });
+        if (candidateList.length > 1) {
+          const altRow = create('div', '', 'actions');
+          altRow.append(create('small', 'Detected contacts:'));
+          for (const cand of candidateList.slice(0, 5)) {
+            const cBtn = button(`${cand.email}${cand.mxValid ? ' ✓' : ''}`, () => {
+              toField.lastChild.value = cand.email;
+            }, 'secondary');
+            cBtn.style.padding = '3px 9px';
+            cBtn.style.fontSize = '11.5px';
+            altRow.append(cBtn);
+          }
+          contactBox.append(altRow);
+        }
+        contactBox.append(toField);
+
+        // 2. Supporting Findings & Pitch Sources Block
+        const findingsBox = create('div', '', 'draft-review-section');
+        findingsBox.append(create('strong', `2. Evidence Supporting This Pitch (${dossier.findings?.length || 0} cited finding${(dossier.findings?.length || 0) === 1 ? '' : 's'})`));
+        if (dossier.summary) findingsBox.append(create('p', dossier.summary));
+        if (dossier.reason) findingsBox.append(create('p', `Why reach out: ${dossier.reason}`, 'small'));
+
+        if (Array.isArray(dossier.findings) && dossier.findings.length) {
+          const fStack = create('div', '', 'draft-findings-list');
+          for (const f of dossier.findings) {
+            const fItem = create('div', '', 'draft-finding-item');
+            const fTop = create('div', '', 'actions');
+            fTop.append(
+              create('span', f.sourceKind && f.sourceKind !== 'website' ? `External ${f.sourceKind}` : 'Website', 'pill neutral'),
+              create('strong', f.statement)
+            );
+            const src = website(f.url, f.sourceTitle ? `${f.sourceTitle.slice(0, 42)} ↗` : 'View source ↗');
+            if (src) fTop.append(src);
+            fItem.append(fTop, create('blockquote', `“${f.quote}”`));
+            fStack.append(fItem);
+          }
+          findingsBox.append(fStack);
+        }
+
+        // 3. Inline Editable Email + Gmail Approval Controls
+        const editorBox = create('form', '', 'draft-review-section stack');
+        editorBox.append(create('strong', '3. Editable Outreach Email (Requires Your Approval to Send)'));
+        const subjInput = field('Subject', 'subject', dossier.outreach?.subject || '', { required: true, maxLength: 160 });
+        const bodyInput = field('Email message', 'body', dossier.outreach?.body || '', { type: 'textarea', required: true, maxLength: 16000 });
+        bodyInput.lastChild.rows = 7;
+
+        const inlineStatus = create('p', !account.mailbox ? 'Connect Gmail in Settings to approve and send directly.' : '', 'small');
+        const btnRow = create('div', '', 'actions');
+        const requestId = crypto.randomUUID();
+
+        const approveSendBtn = btnWithIcon('send', 'Approve & Send via Gmail', null);
+        approveSendBtn.type = 'submit';
+        approveSendBtn.disabled = !account.mailbox;
+
+        const saveEditsBtn = button('Save draft edits', async ev => {
+          await update({
+            action: 'save_draft',
+            fingerprint: job.fingerprint,
+            to: toField.lastChild.value.trim(),
+            subject: subjInput.lastChild.value.trim(),
+            body: bodyInput.lastChild.value.trim()
+          }, ev.currentTarget, `Saved draft edits for ${job.business.name}.`);
+        }, 'btn-soft');
+
+        const fullComposerBtn = button('Full Composer (+ Attachments)', async () => {
+          const email = toField.lastChild.value.trim();
+          if (blocked(email)) return report('Outreach is stopped for this address.', true);
+          const curSubj = subjInput.lastChild.value.trim();
+          const curBody = bodyInput.lastChild.value.trim();
+          if (email !== dossier.contact?.email || curSubj !== dossier.outreach?.subject || curBody !== dossier.outreach?.body) {
+            await api(endpoint, { action: 'save_draft', fingerprint: job.fingerprint, to: email, subject: curSubj, body: curBody }).catch(() => {});
+          }
+          const lead = findOrPrepareLeadForJob(job, email);
+          if (!lead || lead.threads?.length || ['unsubscribe', 'declined', 'bounced'].includes(lead.classification)) {
+            return report('This business has already been contacted or excluded.', true);
+          }
+          persist();
+          compose(lead, null, null, {
+            subject: curSubj,
+            body: curBody,
+            to: email,
+            researchFingerprint: job.fingerprint,
+            onSent: () => render()
+          });
+        }, true);
+
+        btnRow.append(approveSendBtn, saveEditsBtn, fullComposerBtn);
+        editorBox.append(subjInput, bodyInput, inlineStatus, btnRow);
+
+        editorBox.onsubmit = async ev => {
+          ev.preventDefault();
+          const toAddr = toField.lastChild.value.trim();
+          const finalSubject = subjInput.lastChild.value.trim();
+          const finalBody = bodyInput.lastChild.value.trim();
+          if (!toAddr || !finalSubject || !finalBody) {
+            inlineStatus.textContent = 'Recipient, subject, and message are required.';
+            return;
+          }
+          if (blocked(toAddr)) {
+            inlineStatus.textContent = 'Outreach is stopped for this email address.';
+            return;
+          }
+          approveSendBtn.disabled = true;
+          inlineStatus.textContent = 'Saving final edits & sending via Gmail…';
+          try {
+            if (toAddr !== dossier.contact?.email || finalSubject !== dossier.outreach?.subject || finalBody !== dossier.outreach?.body) {
+              await api(endpoint, { action: 'save_draft', fingerprint: job.fingerprint, to: toAddr, subject: finalSubject, body: finalBody });
+            }
+            const lead = findOrPrepareLeadForJob(job, toAddr);
+            if (!lead || lead.threads?.length || ['unsubscribe', 'declined', 'bounced'].includes(lead.classification)) {
+              throw new Error('This business has already been contacted or excluded.');
+            }
+            persist();
+            await workspaceWrite;
+            const sent = await api('/api/send', {
+              to: toAddr,
+              subject: finalSubject,
+              body: finalBody,
+              leadId: lead.id,
+              researchFingerprint: job.fingerprint,
+              attachments: [],
+              requestId
+            });
+            if (!lead.threads) lead.threads = [];
+            if (!lead.threads.some(i => i.id === sent.threadId)) {
+              lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: finalSubject, time: Date.now(), to: toAddr });
+            }
+            if (!lead.due && settings.defaultFollowUpDays > 0) lead.due = futureDateString(settings.defaultFollowUpDays);
+            if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
+            persist();
+            report(`Email sent to ${toAddr} (${job.business.name}).`);
+            await render();
+          } catch (err) {
+            inlineStatus.textContent = err.message;
+            approveSendBtn.disabled = !account.mailbox;
+          }
+        };
+
+        card.append(contactBox, findingsBox, editorBox);
+        return card;
+      });
+
+      list.replaceChildren(...cards);
+      if (drafts.length > limit) {
+        list.append(button(`Show ${Math.min(10, drafts.length - limit)} more drafts`, () => renderDraftsView(limit + 10), true));
+      }
+    }
+
+    // VIEW 4: NEEDS ATTENTION (Interactive Triage & "Tend to It" Center)
+    function renderAttentionView(limit = 15) {
+      const attentionJobs = scopedJobs.filter(j => ['review', 'failed'].includes(j.stage));
+      subBar.hidden = false;
+      subBar.replaceChildren();
+
+      const catDefs = [
+        ['all', 'All'],
+        ['contact', 'Missing / Unverified Contact'],
+        ['angle', 'Thin Evidence / Weak Fit'],
+        ['worker_failed', 'Worker Failed'],
+        ['missing_offer', 'Missing Offer'],
+        ['already_contacted', 'Contacted / Excluded']
+      ];
+      const matchesCat = (job, cat) => {
+        if (cat === 'all') return true;
+        const c = job.attention?.category || (job.stage === 'failed' ? 'worker_failed' : 'weak_fit');
+        if (cat === 'contact') return c === 'missing_contact' || c === 'unverified_contact';
+        if (cat === 'angle') return c === 'weak_fit' || c === 'no_sources';
+        return c === cat;
+      };
+
+      for (const [cKey, cLbl] of catDefs) {
+        const cnt = attentionJobs.filter(j => matchesCat(j, cKey)).length;
+        if (cKey !== 'all' && cnt === 0 && researchAttentionCategoryFilter !== cKey) continue;
+        const pBtn = button(`${cLbl} (${cnt})`, () => {
+          researchAttentionCategoryFilter = cKey;
+          renderAttentionView(15);
+        }, 'secondary');
+        pBtn.setAttribute('aria-pressed', String(researchAttentionCategoryFilter === cKey));
+        subBar.append(pBtn);
+      }
+
+      // Bulk Triage Actions right in subBar!
+      const failedInScope = attentionJobs.filter(j => j.stage === 'failed');
+      const thinStandardInScope = attentionJobs.filter(j =>
+        ['weak_fit', 'no_sources', 'missing_contact'].includes(j.attention?.category) && j.research_mode !== 'deep'
+      );
+      if (failedInScope.length > 0) {
+        subBar.append(button(`Retry all failed (${failedInScope.length})`, ev =>
+          update({ action: 'retry_all_failed', ...(selectedResearchBatchId ? { batchId: selectedResearchBatchId } : {}) }, ev.currentTarget, `Re-queued ${failedInScope.length} failed job(s).`),
+          'btn-soft'));
+      }
+      if (thinStandardInScope.length > 0) {
+        subBar.append(button(`Upgrade ${thinStandardInScope.length} to Deep Research`, ev =>
+          update({ action: 'upgrade_deep', fingerprints: thinStandardInScope.map(j => j.fingerprint) }, ev.currentTarget, `Upgraded ${thinStandardInScope.length} job(s) to multi-run Deep Research.`),
+          'btn-soft'));
+      }
+
+      const q = norm(search.value);
+      const filtered = attentionJobs.filter(job =>
+        matchesCat(job, researchAttentionCategoryFilter) &&
+        (!q || [job.business?.name, job.business?.city, job.attention?.headline, job.last_error].some(v => norm(v).includes(q)))
+      );
+
+      if (!filtered.length) {
+        list.replaceChildren(empty('checkCircle', attentionJobs.length ? 'No items in this category' : 'Nothing needs attention!',
+          attentionJobs.length ? 'Switch category filters above to inspect other items.' : 'All researched businesses either produced ready drafts or were cleanly processed.'));
+        return;
+      }
+
+      const cards = filtered.slice(0, limit).map(job => {
+        const att = job.attention || {
+          category: job.stage === 'failed' ? 'worker_failed' : 'weak_fit',
+          label: job.stage === 'failed' ? 'Failed' : 'Needs review',
+          headline: job.last_error || job.dossier?.reason || 'Manual review required.',
+          detail: '',
+          suggestedEmails: []
+        };
+        const dossier = job.dossier || {};
+        const diag = dossier.diagnostics || {};
+        const card = create('article', '', 'research-job research-attention-card');
+
+        const head = create('div', '', 'research-job-head');
+        const nameWrap = create('div', '', 'research-job-name');
+        nameWrap.append(makeAvatar(job.business), create('h3', job.business.name));
+        if (job.research_mode === 'deep') nameWrap.append(create('span', 'Deep Research', 'pill'));
+        for (const b of (job.batches || []).slice(0, 2)) nameWrap.append(create('span', b.folderName, 'pill neutral'));
+        head.append(nameWrap, create('span', att.label, 'research-status research-review'));
+        card.append(head);
+
+        const metaP = create('p', [job.business.industry, job.business.city].filter(Boolean).join(' · '), 'small');
+        const siteLink = website(job.business.website, 'Open website ↗');
+        if (siteLink) {
+          if (metaP.textContent) metaP.append(document.createTextNode(' · '));
+          metaP.append(siteLink);
+        }
+        if (metaP.childNodes.length) card.append(metaP);
+
+        // Diagnostic explanation box
+        const whyBox = create('div', '', 'research-attention-callout');
+        const whyCopy = create('div', '', 'stack');
+        whyCopy.style.gap = '4px';
+        whyCopy.append(
+          create('strong', `Why this needs attention: ${att.headline}`),
+          ...(att.detail ? [create('p', att.detail, 'small')] : []),
+          ...(diag.sourcesReviewed !== undefined
+            ? [create('p', `Diagnostics: ${diag.passesCompleted || 1} worker pass(es) · ${diag.sourcesReviewed || 0} sources reviewed (${diag.websiteSourcesCount || 0} website, ${diag.externalSourcesCount || 0} external web).`, 'small')]
+            : [])
+        );
+        whyBox.append(whyCopy);
+        card.append(whyBox);
+
+        if (dossier.summary) card.append(create('p', dossier.summary));
+        if (Array.isArray(dossier.findings) && dossier.findings.length) {
+          const det = create('details', '', 'research-findings');
+          det.append(create('summary', `Collected findings (${dossier.findings.length})`));
+          for (const f of dossier.findings) {
+            const p = create('p', f.statement);
+            const s = website(f.url, 'Source ↗');
+            if (s) p.append(document.createTextNode(' '), s);
+            det.append(p, create('blockquote', f.quote));
+          }
+          card.append(det);
+        }
+
+        // INTERACTIVE "TEND TO IT" RESOLUTION WORKFLOWS
+        const tendBox = create('div', '', 'tend-resolution-box stack');
+        tendBox.append(create('strong', 'How to tend to this lead:'));
+
+        if (att.category === 'missing_offer') {
+          const row = create('div', '', 'actions');
+          row.append(
+            btnWithIcon('settings', '1. Set Your Service / Offer in Settings', () => {
+              settingsTab = 'outreach';
+              location.hash = '#settings';
+              renderSettings();
+            }),
+            button('2. Retry Research', ev => update({ action: 'retry', fingerprint: job.fingerprint }, ev.currentTarget, 'Re-queued research job.'), 'btn-soft')
+          );
+          tendBox.append(row);
+        } else if (att.category === 'missing_contact' || att.category === 'unverified_contact') {
+          const contactForm = create('form', '', 'tend-inline-form');
+          const emailField = field('Verify or enter recipient email to unlock draft', 'email', att.suggestedEmails?.[0] || '', {
+            type: 'email',
+            required: true,
+            placeholder: `e.g. hello@${(job.business.website || '').replace(/^https?:\/\/(www\.)?/i, '').split('/')[0] || 'company.com'}`
+          });
+          if (att.suggestedEmails?.length > 0) {
+            const pills = create('div', '', 'actions');
+            pills.append(create('small', 'Candidates found:'));
+            for (const em of att.suggestedEmails) {
+              const b = button(em, () => { emailField.lastChild.value = em; }, 'secondary');
+              b.style.padding = '3px 9px';
+              b.style.fontSize = '11.5px';
+              pills.append(b);
+            }
+            tendBox.append(pills);
+          }
+          const verifyPromoteBtn = create('button', att.hasDraftText ? 'Verify Email & Move to Drafts to Review' : 'Verify Email & Prepare Draft');
+          contactForm.append(emailField, verifyPromoteBtn);
+          contactForm.onsubmit = async ev => {
+            ev.preventDefault();
+            const res = await update({
+              action: 'resolve_contact',
+              fingerprint: job.fingerprint,
+              email: emailField.lastChild.value.trim(),
+              forceAllowMx: att.category === 'unverified_contact'
+            }, verifyPromoteBtn, `Contact verified for ${job.business.name} — ready in Drafts to Review!`);
+            if (res?.ok) {
+              // Sync onto local leads cache too
+              findOrPrepareLeadForJob(job, emailField.lastChild.value.trim());
+              persist();
+            }
+          };
+          tendBox.append(contactForm);
+        } else if (att.category === 'weak_fit' || att.category === 'no_sources') {
+          const angleDetails = create('details', '', 'tend-angle-details');
+          angleDetails.open = true;
+          angleDetails.append(create('summary', 'Add your own spotted issue / research angle or write direct draft'));
+          const angleForm = create('form', '', 'stack');
+          angleForm.style.marginTop = '8px';
+          const noteInput = field('What did you spot on their site / socials? (Guides AI re-research)', 'customNote', job.business?.userResearchNote || '', {
+            placeholder: 'e.g. Slow Shopify product pages, no email capture popup, or outdated booking flow',
+            maxLength: 500
+          });
+          const optEmail = field('Contact email (optional — fill Subject & Message below to create ready draft immediately)', 'email', dossier.contact?.email || att.suggestedEmails?.[0] || '', {
+            type: 'email',
+            placeholder: 'contact@business.com'
+          });
+          const optSubj = field('Direct draft subject (optional)', 'subject', dossier.suggestedDraft?.subject || '', {
+            placeholder: `Quick idea for ${job.business.name}`
+          });
+          const optBody = field('Direct draft body (optional)', 'body', dossier.suggestedDraft?.body || '', {
+            type: 'textarea',
+            placeholder: 'Write or tweak the email directly to move straight to Drafts to Review…'
+          });
+          optBody.lastChild.rows = 4;
+          const formBtns = create('div', '', 'actions');
+          const requeueAngleBtn = create('button', 'Re-research with This Angle');
+          requeueAngleBtn.type = 'submit';
+          formBtns.append(requeueAngleBtn);
+          angleForm.append(noteInput, optEmail, optSubj, optBody, formBtns);
+          angleForm.onsubmit = async ev => {
+            ev.preventDefault();
+            const hasDirectDraft = optEmail.lastChild.value.trim() && optSubj.lastChild.value.trim() && optBody.lastChild.value.trim();
+            await update({
+              action: 'resolve_custom_angle',
+              fingerprint: job.fingerprint,
+              customNote: noteInput.lastChild.value.trim(),
+              email: optEmail.lastChild.value.trim(),
+              subject: optSubj.lastChild.value.trim(),
+              body: optBody.lastChild.value.trim()
+            }, requeueAngleBtn, hasDirectDraft ? `Moved ${job.business.name} to Drafts to Review.` : `Queued ${job.business.name} with your custom angle.`);
+          };
+          angleDetails.append(angleForm);
+          tendBox.append(angleDetails);
+        }
+
+        // Common Resolution Action Bar
+        const commonActs = create('div', '', 'actions');
+        if (att.category !== 'already_contacted') {
+          commonActs.append(
+            button('Run step now', ev => update({ action: 'run_now', fingerprint: job.fingerprint }, ev.currentTarget, `Ran research step for ${job.business.name}.`), 'btn-soft'),
+            ...(job.research_mode !== 'deep'
+              ? [button('Upgrade to Deep Research', ev => update({ action: 'upgrade_deep', fingerprint: job.fingerprint }, ev.currentTarget, `Queued ${job.business.name} for multi-run Deep Research.`), 'btn-soft')]
+              : []),
+            button('Retry in queue', ev => update({ action: 'retry', fingerprint: job.fingerprint }, ev.currentTarget, `Re-queued ${job.business.name}.`), true)
+          );
+        } else if (att.suggestedEmails?.[0]) {
+          commonActs.append(button('View in Inbox', () => {
+            selectedInboxKey = norm(att.suggestedEmails[0]);
+            mobileInboxView = 'thread';
+            location.hash = '#inbox';
+          }, 'btn-soft'));
+        }
+
+        commonActs.append(
+          button('Open Business Dossier', () => {
+            const lead = findOrPrepareLeadForJob(job, dossier.contact?.email || '');
+            if (lead) { persist(); openBusinessPage(lead); }
+            else {
+              upsertLeadIntoFolder(job.business, 'Research Queue');
+              const created = duplicate(job.business);
+              persist();
+              if (created) openBusinessPage(created);
+            }
+          }, true),
+          button('Skip / Dismiss', ev => update({ action: 'dismiss_review', fingerprint: job.fingerprint, reason: 'Dismissed from Needs Attention' }, ev.currentTarget, `Dismissed ${job.business.name}.`), 'danger')
+        );
+        tendBox.append(commonActs);
+        card.append(tendBox);
+        return card;
+      });
+
+      list.replaceChildren(...cards);
+      if (filtered.length > limit) {
+        list.append(button(`Show ${Math.min(15, filtered.length - limit)} more`, () => renderAttentionView(limit + 15), true));
+      }
+    }
+
+    // VIEW 5: SENT MAIL (Actual Gmail subject, recipient, send time, filterable by folder batch, with link to thread)
+    function renderSentView(limit = 20) {
+      subBar.hidden = true;
+      const q = norm(search.value);
+      const sentJobs = scopedJobs.filter(job =>
+        job.stage === 'sent' &&
+        (!q || [job.business?.name, job.receipt?.subject, job.receipt?.recipient, job.business?.city].some(v => norm(v).includes(q)))
+      ).sort((a, b) => (Number(b.receipt?.time) || Date.parse(b.updated_at) || 0) - (Number(a.receipt?.time) || Date.parse(a.updated_at) || 0));
+
+      if (!sentJobs.length) {
+        list.replaceChildren(empty('send', selectedBatch ? `No sent emails in "${selectedBatch.folderName}" yet` : 'No sent research emails yet',
+          readyCount > 0
+            ? `You have ${readyCount} finished draft${readyCount === 1 ? '' : 's'} waiting in Drafts to Review.`
+            : 'Approved drafts sent through Gmail appear here with actual subject, recipient, send time, and thread links.'));
+        return;
+      }
+
+      const cards = sentJobs.slice(0, limit).map(job => {
+        const card = create('article', '', 'research-job');
+        const receipt = job.receipt;
+        const head = create('div', '', 'research-job-head');
+        const nameWrap = create('div', '', 'research-job-name');
+        nameWrap.append(makeAvatar(job.business), create('h3', job.business.name));
+        for (const b of (job.batches || []).slice(0, 2)) {
+          nameWrap.append(create('span', b.folderName, 'pill neutral'));
+        }
+        head.append(nameWrap, create('span', 'Sent via Gmail', 'research-status research-sent'));
+        card.append(head);
+
+        const delivery = create('div', '', 'research-receipt');
+        if (receipt) {
+          delivery.append(
+            create('strong', `Subject: ${receipt.subject || '(No subject)'}`),
+            create('p', `To: ${receipt.recipient} · Sent ${formatTs(Number(receipt.time))}${receipt.mailbox ? ` · via ${receipt.mailbox}` : ''}`, 'small')
+          );
+          const linkActs = create('div', '', 'actions');
+          linkActs.style.marginTop = '6px';
+          if (!receipt.mailbox || receipt.mailbox === account.mailbox) {
+            linkActs.append(button('Open Thread in Job Hunta Inbox', () => {
+              selectedInboxKey = norm(receipt.recipient);
+              mobileInboxView = 'thread';
+              location.hash = '#inbox';
+            }, 'btn-soft'));
+          }
+          if (receipt.threadId) {
+            const gmailLink = create('a', 'Open Gmail Thread ↗', 'secondary gmail-thread-link');
+            gmailLink.href = `https://mail.google.com/mail/u/0/#inbox/${encodeURIComponent(receipt.threadId)}`;
+            gmailLink.target = '_blank';
+            gmailLink.rel = 'noreferrer';
+            linkActs.append(gmailLink);
+          }
+          delivery.append(linkActs);
+        } else {
+          delivery.append(create('p', 'Marked sent. Detailed Gmail message metadata is unavailable for this legacy entry.', 'small'));
+        }
+        card.append(delivery);
+        return card;
+      });
+
+      list.replaceChildren(...cards);
+      if (sentJobs.length > limit) {
+        list.append(button(`Show ${Math.min(20, sentJobs.length - limit)} more sent emails`, () => renderSentView(limit + 20), true));
+      }
+    }
+
+    function renderActiveView() {
+      if (researchView === 'batches') renderBatchesView();
+      else if (researchView === 'drafts') renderDraftsView();
+      else if (researchView === 'attention') renderAttentionView();
+      else if (researchView === 'sent') renderSentView();
+      else renderProgressView();
+    }
+
+    search.oninput = () => {
+      searchValue = search.value;
+      renderActiveView();
+    };
+    renderActiveView();
+
+    feed.append(viewTabs, toolbar, subBar, list);
+    const tools = create('div', '', 'research-sidebar');
+    tools.append(addQueuePanel);
+    const columns = create('div', '', 'research-columns');
+    columns.append(feed, tools);
+    content.replaceChildren(metrics, capBar, columns);
+  }
+
+  async function load(trigger) {
+    if (trigger) trigger.disabled = true;
+    try { await render(); }
+    catch (error) { feedback.textContent = error.message; }
+    finally { if (trigger) trigger.disabled = false; }
+  }
+  researchPollTimer = setInterval(() => {
+    if (canPoll()) render(true).catch(() => {});
+  }, 15000);
+  await load();
+}
+
+async function renderAgentStudio() {
+  const page = $('#agents-content');
+  if (!page || !currentUser) return;
+  clearInterval(agentPollTimer);
+  const ownerId = currentUser.id;
+  const shell = create('div', '', 'agent-studio');
+  const header = create('header', '', 'agent-studio-header');
+  const title = create('h1', 'Agent Studio');
+  title.id = 'agents-title';
+  const headingCopy = create('div', '', 'stack');
+  headingCopy.append(title, create('p', 'Run a background investigation that combines business research, website audit, market signals, competitors, strategy, and an evidence-linked email draft.', 'small'));
+  header.append(headingCopy);
+  const status = create('p', 'Loading investigations…', 'small');
+  status.setAttribute('role', 'status');
+
+  const launchCard = create('section', '', 'surface card-pad stack agent-launch-card');
+  launchCard.append(create('h2', 'Start an investigation'), create('p', 'Choose a saved lead or enter a public business website. Each run is saved and can resume through the background worker.', 'small'));
+  const leadOptions = { '': 'Enter a business below' };
+  for (const lead of leads) leadOptions[lead.id] = [lead.name, lead.city].filter(Boolean).join(' · ');
+  const leadSelect = selectField('Saved lead (optional)', 'leadId', leadOptions);
+  const nameField = field('Business name', 'name', '', { placeholder: 'e.g. Northstar Dental Studio', maxLength: 180 });
+  const urlField = field('Business website', 'website', '', { type: 'url', placeholder: 'https://business.example', maxLength: 2000 });
+  const locGrid = create('div', '', 'grid-2');
+  const cityField = field('City / region', 'city', '', { maxLength: 100 });
+  const industryField = field('Industry', 'industry', '', { maxLength: 120 });
+  locGrid.append(cityField, industryField);
+  const customGrid = create('div', '', 'grid-2');
+  customGrid.append(nameField, urlField);
+  const launchButton = btnWithIcon('sparkles', 'Start full investigation', async ev => {
+    launchButton.disabled = true;
+    status.textContent = 'Creating your saved run…';
+    try {
+      const payload = leadSelect.lastChild.value
+        ? { action: 'start', leadId: leadSelect.lastChild.value }
+        : { action: 'start', business: {
+            name: nameField.lastChild.value.trim(), website: urlField.lastChild.value.trim(),
+            city: cityField.lastChild.value.trim(), industry: industryField.lastChild.value.trim()
+          } };
+      const result = await api('/api/agents/runs', payload);
+      selectedAgentRunId = result.run.id;
+      await load();
+      status.textContent = 'Investigation queued. The scheduled worker will keep progressing while you are offline.';
+    } catch (error) {
+      status.textContent = error.message;
+      report(error.message, true);
+    } finally {
+      launchButton.disabled = false;
+    }
+  });
+  launchButton.type = 'button';
+  leadSelect.lastChild.onchange = () => {
+    const selected = leads.find(lead => lead.id === leadSelect.lastChild.value);
+    if (selected) {
+      nameField.lastChild.value = selected.name || '';
+      urlField.lastChild.value = selected.website || '';
+      cityField.lastChild.value = selected.city || '';
+      industryField.lastChild.value = selected.industry || '';
+    }
+  };
+  launchCard.append(leadSelect, customGrid, locGrid, launchButton);
+
+  const body = create('div', '', 'agent-studio-grid');
+  const historyCard = create('section', '', 'surface card-pad stack agent-history');
+  historyCard.append(create('h2', 'Investigation history'));
+  const detailCard = create('section', '', 'surface card-pad stack agent-run-detail');
+  detailCard.append(create('p', 'Select an investigation or start a new one.', 'small'));
+  body.append(historyCard, detailCard);
+  shell.append(header, launchCard, status, body);
+  page.replaceChildren(shell);
+
+  function fmtDate(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+  }
+
+  async function showRun(runId) {
+    selectedAgentRunId = runId;
+    try {
+      const info = await api(`/api/agents/runs/${encodeURIComponent(runId)}`);
+      if (!detailCard.isConnected || currentUser?.id !== ownerId) return;
+      const { run, tasks = [], activity = [], dossier, opportunities = [], draft } = info;
+      const titleRow = create('div', '', 'agent-detail-title');
+      const detailTitle = create('div', '', 'stack');
+      detailTitle.append(create('h2', run.business?.name || 'Business investigation'), create('p', `${run.business?.industry || 'Business'}${run.business?.city ? ` · ${run.business.city}` : ''} · Started ${fmtDate(run.created_at)}`, 'small'));
+      titleRow.append(detailTitle);
+      titleRow.append(create('span', run.status, `pill agent-status-${run.status}`));
+      const progress = create('div', '', 'agent-progress-track');
+      const progressFill = create('div', '', 'agent-progress-fill');
+      progressFill.style.width = `${tasks.length ? Math.round(tasks.filter(task => task.status === 'complete').length / tasks.length * 100) : 0}%`;
+      progress.append(progressFill);
+      const taskList = create('ol', '', 'agent-task-list');
+      for (const task of tasks) {
+        const row = create('li', '', `agent-task agent-task-${task.status}`);
+        const label = info.agents?.[task.agent_key]?.label || task.agent_key.replaceAll('_', ' ');
+        row.append(create('span', label), create('span', task.status));
+        if (task.last_error) row.append(create('small', task.last_error, 'small'));
+        taskList.append(row);
+      }
+      const acts = create('div', '', 'actions agent-run-actions');
+      acts.append(
+        button('Advance one step now', async ev => {
+          ev.currentTarget.disabled = true;
+          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'advance' }); await load(); }
+          catch (error) { status.textContent = error.message; }
+          finally { ev.currentTarget.disabled = false; }
+        }, 'btn-soft'),
+        ...(run.status === 'failed' ? [button('Retry failed steps', async ev => {
+          ev.currentTarget.disabled = true;
+          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'retry_failed' }); await load(); }
+          catch (error) { status.textContent = error.message; }
+          finally { ev.currentTarget.disabled = false; }
+        }, 'btn-soft')] : []),
+        ...(run.status === 'queued' || run.status === 'running' ? [button('Cancel run', async ev => {
+          ev.currentTarget.disabled = true;
+          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'cancel' }); await load(); }
+          catch (error) { status.textContent = error.message; }
+        }, true)] : [])
+      );
+
+      const activityBox = create('div', '', 'agent-activity-list');
+      activityBox.append(create('h3', 'Agent activity'));
+      for (const item of activity.slice(-20).reverse()) {
+        const line = create('div', '', 'agent-activity-item');
+        line.append(create('span', item.message || item.event_type), create('small', fmtDate(item.created_at), 'small'));
+        activityBox.append(line);
+      }
+
+      const sections = [];
+      if (dossier) {
+        const summary = create('section', '', 'agent-result-section stack');
+        summary.append(create('h3', 'Business intelligence dossier'), create('p', dossier.research?.summary || 'Research completed.'));
+        if (dossier.audit?.auditReport?.overallScore !== undefined) summary.append(create('p', `Website health ${dossier.audit.auditReport.overallScore}/100 · ${dossier.audit.auditReport.findings?.length || 0} findings`, 'small'));
+        if (dossier.marketing?.gaps?.length) summary.append(create('p', `Marketing signals: ${dossier.marketing.gaps.slice(0, 4).join(' · ')}`, 'small'));
+        sections.push(summary);
+      }
+      if (opportunities.length) {
+        const opportunityBox = create('section', '', 'agent-result-section stack');
+        opportunityBox.append(create('h3', 'Commercial opportunities'));
+        for (const item of opportunities.slice(0, 12)) {
+          const opportunity = item.opportunity || item;
+          const row = create('article', '', 'agent-opportunity');
+          row.append(create('strong', opportunity.title || 'Opportunity'), create('p', opportunity.problem || opportunity.evidence || '', 'small'), create('p', opportunity.solution || '', 'small'));
+          opportunityBox.append(row);
+        }
+        sections.push(opportunityBox);
+      }
+      if (draft) {
+        const draftRow = draft.outreach_drafts || draft;
+        const outreachBox = create('section', '', 'agent-result-section stack');
+        outreachBox.append(create('h3', 'Personalized email · approval required'));
+        const toField = field('Recipient', 'to', draftRow.recipient || '', { type: 'email', required: true });
+        const subjectInput = field('Subject', 'subject', draftRow.subject || '', { required: true, maxLength: 150 });
+        const bodyInput = field('Message', 'body', draftRow.body || '', { type: 'textarea', required: true });
+        bodyInput.lastChild.rows = 7;
+        const sendStatus = create('p', '', 'small');
+        const sendActs = create('div', '', 'actions');
+        sendActs.append(
+          button('Save draft edits', async ev => {
+            ev.currentTarget.disabled = true;
+            try {
+              await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
+                action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
+              });
+              sendStatus.textContent = 'Draft saved and available in Research Queue → Drafts to review.';
+              await load();
+            } catch (error) { sendStatus.textContent = error.message; }
+            finally { ev.currentTarget.disabled = false; }
+          }, 'btn-soft'),
+          ...(draftRow.status !== 'sent' && account.mailbox ? [button('Send via Gmail', async ev => {
+            ev.currentTarget.disabled = true;
+            sendStatus.textContent = 'Sending the email you approved…';
+            try {
+              await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
+                action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
+              });
+              await workspaceWrite;
+              const researchFingerprint = info.tasks.find(task => task.task_key === 'business_research')?.output?.fingerprint;
+              if (!researchFingerprint) throw new Error('This investigation has no sendable Research Queue draft.');
+              const sent = await api('/api/send', {
+                to: toField.lastChild.value.trim(), subject: subjectInput.lastChild.value.trim(), body: bodyInput.lastChild.value.trim(),
+                leadId: run.business.id, researchFingerprint,
+                attachments: [], requestId: `agent-${run.id}`
+              });
+              const lead = leads.find(item => item.id === run.business.id);
+              if (lead) {
+                lead.threads ||= [];
+                if (!lead.threads.some(thread => thread.id === sent.threadId)) lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: subjectInput.lastChild.value.trim(), time: Date.now(), to: toField.lastChild.value.trim() });
+                persist();
+              }
+              sendStatus.textContent = `Sent to ${toField.lastChild.value.trim()}.`;
+              await load();
+            } catch (error) { sendStatus.textContent = error.message; }
+            finally { ev.currentTarget.disabled = false; }
+          })] : [])
+        );
+        outreachBox.append(toField, subjectInput, bodyInput, sendActs, sendStatus);
+        if (draftRow.status === 'sent') outreachBox.append(create('p', 'Gmail confirmed this message was sent.', 'small'));
+        sections.push(outreachBox);
+      }
+
+      detailCard.replaceChildren(titleRow, progress, taskList, acts, ...sections, activityBox);
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  async function load() {
+    try {
+      const payload = await api('/api/agents/runs');
+      if (!shell.isConnected || currentUser?.id !== ownerId) return;
+      const runs = payload.runs || [];
+      historyCard.replaceChildren(create('h2', 'Investigation history'));
+      if (!runs.length) historyCard.append(create('p', 'Your investigation history will appear here.', 'small'));
+      for (const run of runs) {
+        const selectRun = button('', () => showRun(run.id), 'agent-history-item');
+        selectRun.append(create('strong', run.business?.name || 'Business'), create('small', `${run.status} · ${run.progress?.completed || 0}/${run.progress?.total || 0} steps · ${fmtDate(run.updated_at)}`, 'small'));
+        historyCard.append(selectRun);
+      }
+      if (selectedAgentRunId && runs.some(run => run.id === selectedAgentRunId)) await showRun(selectedAgentRunId);
+      else if (runs.length) await showRun(runs[0].id);
+      else detailCard.replaceChildren(create('p', 'Start an investigation to see the agent plan and activity here.', 'small'));
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  agentPollTimer = setInterval(() => {
+    if (currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open) load();
+  }, 15000);
+  await load();
+}
+
+async function openRecurringDiscovery() {
+  const endpoint = '/api/discovery/recurring';
+  const content = create('div', '', 'stack recurring-discovery');
+  show('New Matches', content);
+  async function update(action, trigger) {
+    trigger.disabled = true;
+    try {
+      await api(endpoint, action);
+      await render();
+    } catch (error) {
+      report(error.message, true);
+    } finally {
+      trigger.disabled = false;
+    }
+  }
+  async function render() {
+    const { schedules, matches } = await api(endpoint);
+    if (!content.isConnected) return;
+    const form = create('form', '', 'stack');
+    const add = create('button', 'Schedule search');
+    form.append(create('h3', 'Recurring searches'),
+      field('Industry', 'industry', $('#industry-input')?.value || '', { required: true, maxLength: 50 }),
+      field('City', 'city', $('#city-input')?.value || '', { required: true, maxLength: 75 }),
+      field('Target platform', 'platform', '', { placeholder: 'Optional', maxLength: 80 }),
+      field('Exclude terms', 'exclude', '', { placeholder: 'Optional, comma-separated', maxLength: 240 }),
+      selectField('Run cadence', 'cadence', { weekly: 'Weekly', daily: 'Daily' }, 'weekly'),
+      selectField('Research new matches', 'prepareMatches', { no: 'Off', yes: 'Prepare dossiers and drafts' }, 'no'), add);
+    form.onsubmit = event => {
+      event.preventDefault();
+      const { industry, city, platform, exclude, cadence, prepareMatches } = Object.fromEntries(new FormData(form));
+      update({ action: 'create', industry, city, cadence, prepareMatches: prepareMatches === 'yes',
+        profile: { industry, platform, exclude } }, add);
+    };
+    const schedulesList = create('div', '', 'stack');
+    for (const schedule of schedules) {
+      const row = create('div', '', 'outreach-queue-row');
+      const name = create('div');
+      const status = { quota: 'Daily quota reached', retry: 'Will retry', complete: 'Last run completed' }[schedule.last_status];
+      name.append(create('strong', `${schedule.industry} · ${schedule.city}`),
+        create('p', schedule.enabled ? [`Due from ${new Date(schedule.next_run_at).toLocaleDateString()}`, status].filter(Boolean).join(' · ') : 'Paused', 'small'));
+      const cadence = selectField('Cadence', 'cadence', { weekly: 'Weekly', daily: 'Daily' }, schedule.cadence);
+      cadence.lastChild.onchange = event => update({ action: 'cadence', id: schedule.id, cadence: event.target.value }, event.target);
+      row.append(name, cadence, button(schedule.enabled ? 'Pause' : 'Resume', event =>
+        update({ action: 'toggle', id: schedule.id, enabled: !schedule.enabled }, event.currentTarget), true),
+        button(schedule.prepare_matches ? 'Stop queuing research' : 'Auto-queue research', event =>
+          update({ action: 'prepare', id: schedule.id, enabled: !schedule.prepare_matches }, event.currentTarget), true));
+      schedulesList.append(row);
+    }
+    const saved = matches.filter(match => match.state === 'saved');
+    const contacted = saved.filter(match => duplicate(match.business)?.threads?.length).length;
+    const fresh = matches.filter(match => match.state === 'new');
+    const digest = create('div', '', 'stack');
+    digest.append(create('h3', `New Matches (${fresh.length})`),
+      create('p', `${saved.length} saved · ${contacted} contacted`, 'small'));
+    if (!fresh.length) digest.append(create('p', 'New results will appear here after your scheduled search runs.', 'small'));
+    for (const match of fresh) {
+      const business = match.business;
+      const row = create('article', '', 'outreach-queue-row');
+      const info = create('div');
+      info.append(create('strong', business.name), create('p', match.reasons.join(' · '), 'small'));
+      const source = website(business.source, 'View source') || website(business.website, 'View website');
+      if (source) info.append(source);
+      const save = button('Save', async () => {
+        save.disabled = true;
+        try {
+          upsertLeadIntoFolder(business, 'Recurring discovery');
+          const lead = duplicate(business);
+          persist();
+          await workspaceWrite;
+          await update({ action: 'save', fingerprint: match.fingerprint, leadId: lead?.id }, save);
+        } catch (error) {
+          report(error.message, true);
+        } finally { save.disabled = false; }
+      }, true);
+      const research = button('Research', async () => {
+        research.disabled = true;
+        try {
+          await api('/api/research/jobs', { action: 'enqueue', fingerprint: match.fingerprint });
+          dialog.close();
+          openResearchQueue();
+        } catch (error) { report(error.message, true); }
+        finally { research.disabled = false; }
+      }, true);
+      row.append(info, save, research, button('Dismiss', event =>
+        update({ action: 'dismiss', fingerprint: match.fingerprint }, event.currentTarget), true));
+      digest.append(row);
+    }
+    content.replaceChildren(digest, form, schedulesList);
+  }
+  content.append(create('p', 'Loading matches…', 'small'));
+  try { await render(); }
+  catch (error) { content.replaceChildren(create('p', error.message)); }
+}
+
+let discoverTelemetry = null;
+function renderDiscoverTelemetryStrip() {
+  const el = $('#discover-telemetry-strip');
+  if (!el) return;
+  if (!discoverTelemetry) {
+    el.hidden = true;
+    return;
+  }
+  const t = discoverTelemetry;
+  const providersText = Array.isArray(t.providersUsed) && t.providersUsed.length ? t.providersUsed.join(', ') : 'Routing…';
+  el.hidden = false;
+  el.replaceChildren(
+    ...[
+      ['Queries', t.queriesGenerated || 0],
+      ['Providers', providersText],
+      ['Discovered', t.websitesDiscovered || results.length],
+      ['Inspected', t.websitesInspected || 0],
+      ['Platforms', t.platformsDetected || 0],
+      ['Verified', t.businessesVerified || 0],
+      ['Dupes Removed', t.duplicatesRemoved || 0],
+      ['Skipped/Err', t.errorsSkipped || 0]
+    ].map(([k, v]) => {
+      const pill = create('span', '', 'telemetry-pill');
+      pill.append(create('small', k), create('strong', String(v)));
+      return pill;
+    })
+  );
+}
+
+/* ---------------- FIND BUSINESSES (Figma Table + Pagination) ---------------- */
+function getVisibleSearchResults() {
+  let list = results;
+  const mode = $('#results-filter')?.value || '';
+  if (mode === 'shopify') list = list.filter(item => item.platform === 'Shopify' || (item.detectedPlatforms || []).some(p => p.id === 'shopify'));
+  else if (mode === 'ecommerce') list = list.filter(item => (item.platform && item.platform !== 'Custom / Website' && item.platform !== 'Reddit Lead') || item.targetPlatform || (item.detectedPlatforms || []).length > 0);
+  else if (mode === 'rented_platform') {
+    list = list.filter(item => ['link_in_bio', 'directory', 'social_only'].includes(item.channelMeta?.channel) || classifyRentedOrIntermediaryUrl(item.website).isIntermediary);
+  } else if (mode === 'new_domains') {
+    list = list.filter(item => ['new_domain', 'launch'].includes(item.channelMeta?.channel));
+  } else if (mode === 'reddit') {
+    list = list.filter(item => Boolean(item.redditMeta) || item.platform === 'Reddit Lead' || ['job_board', 'ad_funnel'].includes(item.channelMeta?.channel));
+  } else if (mode === 'low') list = list.filter(item => (item.searchRank || 0) >= 21 || (item.searchPage || 0) >= 3);
+  else if (mode === 'ultra_low') list = list.filter(item => (item.searchRank || 0) >= 81 || (item.searchPage || 0) >= 9);
+
+  const platFilter = ($('#results-platform-filter')?.value || '').trim().toLowerCase();
+  if (platFilter) {
+    list = list.filter(item =>
+      (Array.isArray(item.detectedPlatforms) && item.detectedPlatforms.some(p => p.id === platFilter)) ||
+      String(item.platform || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').includes(platFilter) ||
+      (Array.isArray(item.techStack) && item.techStack.some(t => String(t).toLowerCase().replace(/[^a-z0-9]+/g, '_').includes(platFilter)))
+    );
+  }
+
+  const minConf = Number($('#results-confidence-filter')?.value || 0);
+  if (minConf > 0) {
+    list = list.filter(item => {
+      const top = Math.max(
+        Number(item.platformConfidenceScore) || 0,
+        ...(Array.isArray(item.detectedPlatforms) ? item.detectedPlatforms.map(p => Number(p.confidence) || 0) : [])
+      );
+      return top >= minConf;
+    });
+  }
+
+  const contactFilter = $('#results-contact-filter')?.value || '';
+  if (contactFilter === 'has_email') list = list.filter(item => Boolean(item.email));
+  else if (contactFilter === 'has_phone') list = list.filter(item => Boolean(item.phone));
+  else if (contactFilter === 'has_pages') {
+    list = list.filter(item => ((item.detectedLandingPages?.length || 0) + (item.detectedNewsletterPages?.length || 0)) > 0);
+  }
+
+  return list;
+}
+
+function saveDiscoverySession() {
+  if (!currentUser?.id) return;
+  const key = userDiscoveryKey(currentUser.id);
+  if (!results.length) {
+    try { localStorage.removeItem(key); } catch {}
+    return;
+  }
+  const cleanItems = results.slice(0, 1000).map(item => {
+    const copy = { ...item };
+    delete copy.scanning;
+    return copy;
+  });
+  const payload = {
+    results: cleanItems,
+    resultsPage,
+    resultsFilter: $('#results-filter')?.value || '',
+    activeSearchFolder: activeSearchFolder || '',
+    formState: {
+      industry: $('#industry-input')?.value || '',
+      city: $('#city-input')?.value || '',
+      rankMode: $('#rank-mode')?.value || 'all'
+    },
+    updatedAt: Date.now()
+  };
+  try {
+    localStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    try {
+      payload.results = cleanItems.slice(0, 350).map(item => {
+        const slim = { ...item };
+        delete slim.siteImages;
+        delete slim.keyLinks;
+        return slim;
+      });
+      localStorage.setItem(key, JSON.stringify(payload));
+    } catch {}
+  }
+}
+
+function scheduleDiscoveryPersist(immediate = false) {
+  if (discoveryPersistTimer) {
+    clearTimeout(discoveryPersistTimer);
+    discoveryPersistTimer = null;
+  }
+  if (immediate) {
+    saveDiscoverySession();
+    return;
+  }
+  discoveryPersistTimer = setTimeout(() => {
+    discoveryPersistTimer = null;
+    saveDiscoverySession();
+  }, 650);
+}
+
+function renderEmptyDiscoverState() {
+  if ($('#results')) {
+    $('#results').replaceChildren(empty('search', 'Start a search', 'Choose or enter an industry and enter the city you want to explore.'));
+  }
+  if ($('#save-all')) $('#save-all').hidden = true;
+  if ($('#clear-results')) $('#clear-results').hidden = true;
+  if ($('#results-pagination')) $('#results-pagination').hidden = true;
+  if ($('#results-count')) $('#results-count').textContent = '';
+  if ($('#scrape-banner')) $('#scrape-banner').hidden = true;
+}
+
+function restoreDiscoverySession(userId) {
+  if (!userId) {
+    results = [];
+    resultsPage = 1;
+    renderEmptyDiscoverState();
+    return false;
+  }
+  try {
+    const raw = localStorage.getItem(userDiscoveryKey(userId));
+    if (!raw) {
+      results = [];
+      resultsPage = 1;
+      renderEmptyDiscoverState();
+      return false;
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.results) || !parsed.results.length) {
+      results = [];
+      resultsPage = 1;
+      renderEmptyDiscoverState();
+      return false;
+    }
+    const leadMap = new Map(leads.filter(l => l?.id).map(l => [l.id, l]));
+    results = parsed.results.map(item => {
+      const clean = { ...item };
+      delete clean.scanning;
+      const savedMatch = clean.id ? leadMap.get(clean.id) : null;
+      if (savedMatch) {
+        if (!clean.email && savedMatch.email) clean.email = savedMatch.email;
+        if ((!clean.platform || clean.platform === 'Custom / Website') && savedMatch.platform) clean.platform = savedMatch.platform;
+      }
+      return clean;
+    });
+    resultsPage = Math.max(1, Number(parsed.resultsPage) || 1);
+    activeSearchFolder = parsed.activeSearchFolder || '';
+
+    const fs = parsed.formState || {};
+    if (fs.industry !== undefined && $('#industry-input')) $('#industry-input').value = fs.industry;
+    if (fs.city !== undefined && $('#city-input')) $('#city-input').value = fs.city;
+    if (fs.rankMode && $('#rank-mode')) {
+      const hasOpt = [...$('#rank-mode').options].some(o => o.value === fs.rankMode && !o.hidden);
+      $('#rank-mode').value = hasOpt ? fs.rankMode : 'all';
+    }
+    if (parsed.resultsFilter !== undefined && $('#results-filter')) $('#results-filter').value = parsed.resultsFilter;
+
+    renderResults();
+    updateScrapeBanner();
+    return true;
+  } catch {
+    results = [];
+    resultsPage = 1;
+    renderEmptyDiscoverState();
+    return false;
+  }
+}
+
+function clearSearchResults() {
+  searchGeneration++;
+  if (searchController) {
+    searchController.abort();
+    searchController = null;
+  }
+  if (discoveryPersistTimer) {
+    clearTimeout(discoveryPersistTimer);
+    discoveryPersistTimer = null;
+  }
+  streamActive = false;
+  activeWorkers = 0;
+  results = [];
+  resultsPage = 1;
+  activeSearchFolder = '';
+  if ($('#results-filter')) $('#results-filter').value = '';
+  if ($('#results-platform-filter')) $('#results-platform-filter').value = '';
+  if ($('#results-confidence-filter')) $('#results-confidence-filter').value = '0';
+  if ($('#results-contact-filter')) $('#results-contact-filter').value = '';
+  discoverTelemetry = null;
+  renderDiscoverTelemetryStrip();
+  if (currentUser?.id) {
+    try { localStorage.removeItem(userDiscoveryKey(currentUser.id)); } catch {}
+  }
+  renderEmptyDiscoverState();
+  updateScrapeBanner();
+  report('Search results cleared. Your saved leads remain safe in Saved Leads.');
+}
+
+function renderResults() {
+  const visibleResults = getVisibleSearchResults();
+  const unsavedCount = visibleResults.filter(item => !duplicate(item)).length;
+  const saveAllBtn = $('#save-all');
+  if (saveAllBtn) {
+    saveAllBtn.hidden = visibleResults.length === 0;
+    saveAllBtn.disabled = unsavedCount === 0;
+    saveAllBtn.textContent = unsavedCount ? `Save all (${unsavedCount})` : 'All saved';
+  }
+  const clearBtn = $('#clear-results');
+  if (clearBtn) {
+    clearBtn.hidden = results.length === 0;
+  }
+  const withEmailCount = results.filter(item => item.email).length;
+  const shopifyCount = results.filter(item => item.platform === 'Shopify').length;
+  const countEl = $('#results-count');
+  if (countEl) {
+    countEl.textContent = results.length
+      ? `(${visibleResults.length} shown · ${shopifyCount} Shopify · ${withEmailCount} with email)`
+      : '';
+  }
+
+  const paginationEl = $('#results-pagination');
+  if (!visibleResults.length) {
+    if (paginationEl) paginationEl.hidden = true;
+    if (results.length) {
+      $('#results').replaceChildren(empty('search', 'No matching results for this filter', streamActive ? 'Still scanning websites in the background…' : 'Switch filter to view all scraped businesses.'));
+    }
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(visibleResults.length / pageSize));
+  if (resultsPage > totalPages) resultsPage = totalPages;
+  if (resultsPage < 1) resultsPage = 1;
+  const startIndex = (resultsPage - 1) * pageSize;
+  const pageItems = visibleResults.slice(startIndex, startIndex + pageSize);
+
+  const wrap = create('div', '', 'data-table-wrap');
+  const table = create('table', '', 'data-table');
+  const thead = create('thead');
+  thead.innerHTML = '<tr><th>Business</th><th>Industry &amp; Rank</th><th>Location</th><th>Website &amp; Email</th><th>Actions</th></tr>';
+  const tbody = create('tbody');
+
+  for (const item of pageItems) {
+    const saved = duplicate(item);
+    const tr = create('tr', '', 'clickable-row');
+    tr.onclick = () => openBusinessPage(item);
+
+    const tdBiz = create('td');
+    const bizBox = create('div', '', 'cell-biz');
+    const bizText = create('div');
+    bizText.append(create('strong', item.name), create('small', item.phone || item.openHours || ''));
+    bizBox.append(makeAvatar(item), bizText);
+    tdBiz.append(bizBox);
+
+    const tdInd = create('td');
+    tdInd.append(create('div', item.industry || 'Business'));
+    const badges = create('div', '', 'actions');
+    if (Array.isArray(item.detectedPlatforms) && item.detectedPlatforms.length) {
+      for (const plat of item.detectedPlatforms.slice(0, 4)) {
+        const tone = plat.confidence >= 90 ? 'pill' : plat.confidence >= 75 ? 'pill' : 'pill wait';
+        const roleTag = plat.usageRole === 'embedded_form' ? ' · Form' : plat.usageRole === 'tracking_script' ? ' · Script' : plat.isCustomDomain ? ' · Custom' : '';
+        badges.append(create('span', `${plat.name} ${plat.confidence}%${roleTag}`, `${tone} platform-conf-pill`));
+      }
+    } else if (item.platform && item.platform !== 'Custom / Website') {
+      badges.append(create('span', item.platform, 'pill'));
+    } else if (item.targetPlatform) {
+      badges.append(create('span', item.targetPlatform, 'pill neutral'));
+    }
+    if (item.verificationStatus && item.verificationStatus !== 'unverified') {
+      const vLabel = item.verificationStatus === 'strongly_verified' ? 'Strongly Verified' : item.verificationStatus === 'verified' ? 'Verified' : 'Possible';
+      badges.append(create('span', vLabel, item.verificationStatus === 'possible' ? 'pill wait' : 'verify-pill verified'));
+    }
+    if (Array.isArray(item.pageTypes) && item.pageTypes.length) {
+      const primaryType = item.pageTypes.find(t => t !== 'main_website') || item.pageTypes[0];
+      if (primaryType) badges.append(create('span', primaryType.replace(/_/g, ' '), 'pill neutral'));
+    }
+    if (item.searchRank) badges.append(create('span', `Rank #${item.searchRank}`, item.searchRank >= 21 ? 'pill wait' : 'pill neutral'));
+    if (item.redditMeta?.intentType) badges.append(create('span', item.redditMeta.intentType, 'pill'));
+    if (item.discoveryProvider) badges.append(create('span', item.discoveryProvider, 'pill neutral'));
+    tdInd.append(badges);
+
+    const locText = [item.registeredLocation || item.city || item.state, item.country, item.address].filter(Boolean).join(' · ') || '—';
+    const tdLoc = create('td');
+    tdLoc.append(create('div', locText));
+    if (item.locationConfidence) {
+      tdLoc.append(create('small', `Location confidence ${item.locationConfidence}%`, 'small'));
+    }
+
+    const tdWeb = create('td');
+    if (item.website) tdWeb.append(website(item.website, item.website.replace(/^https?:\/\/(www\.)?/, '').slice(0, 34)));
+    else if (item.redditMeta?.permalink) tdWeb.append(website(item.redditMeta.permalink, `reddit.com/r/${item.redditMeta.subreddit}`));
+    else tdWeb.append(create('span', 'No website', 'small'));
+    const extraPages = [...(item.detectedLandingPages || []), ...(item.detectedNewsletterPages || [])].slice(0, 2);
+    if (extraPages.length) {
+      const lpRow = create('div', '', 'actions');
+      for (const lp of extraPages) {
+        const lLink = website(lp, lp.replace(/^https?:\/\/(www\.)?/, '').slice(0, 26));
+        if (lLink) lpRow.append(lLink);
+      }
+      tdWeb.append(lpRow);
+    }
+    const emailRow = create('div');
+    if (item.email) emailRow.append(create('span', item.email, 'pill'));
+    else if (item.scanning) emailRow.append(create('span', 'Scanning…', 'pill wait'));
+    else emailRow.append(create('span', 'Needs email', 'pill wait'));
+    tdWeb.append(emailRow);
+
+    const tdAct = create('td');
+    const actGroup = create('div', '', 'actions');
+    actGroup.onclick = e => e.stopPropagation();
+    const viewBtn = button(saved ? 'View' : 'Save & View', () => openBusinessPage(item), 'btn-soft');
+    actGroup.append(viewBtn);
+    if (!item.email && item.website && !item.scanning && !item.scanned) {
+      actGroup.append(button('Comb', event => enrichItemEmail(item, event.currentTarget), true));
+    }
+    tdAct.append(actGroup);
+
+    tr.append(tdBiz, tdInd, tdLoc, tdWeb, tdAct);
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  wrap.append(table);
+  $('#results').replaceChildren(wrap);
+
+  renderPagination(paginationEl, resultsPage, totalPages, visibleResults.length, newPage => {
+    resultsPage = newPage;
+    renderResults();
+    scheduleDiscoveryPersist(true);
+    $('#results').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+}
+
+/* ---------------- SAVED LEADS (Figma KPI Grid + Clean Table) ---------------- */
+function buildSearchFolderName(industry = '', city = '', rankMode = 'all', sourceType = 'local', extraLabel = '') {
+  const cleanCity = String(city || '').trim() || (sourceType === 'reddit' ? 'Buyer Intent' : 'Online');
+  const base = [String(industry).trim(), cleanCity].filter(Boolean).join(' · ') || 'Search Results';
+  if (sourceType === 'directory') return `${base} (${extraLabel || 'Link-in-Bio / Directory'})`;
+  if (sourceType === 'launches') return `${base} (${extraLabel || 'New Domains & Launches'})`;
+  if (sourceType === 'reddit') return `${base} (${extraLabel || 'Hiring & Buyer Intent'})`;
+  if (sourceType === 'platform') return `${base} (${extraLabel || 'Platform'})`;
+  if (rankMode === 'chamber') return `${base} (Chamber & Trade)`;
+  if (rankMode === 'shopify') return `${base} (Shopify)`;
+  if (rankMode === 'deep_full') return `${base} (Pages 1–25+ Full)`;
+  if (rankMode === 'deep_19') return `${base} (Pages 9–19 Ultra-Low)`;
+  if (rankMode === 'deep_15') return `${base} (Pages 6–15 Deep)`;
+  if (rankMode === 'low') return `${base} (Pages 3–11 Low-Rank)`;
+  return base;
+}
+
+function upsertLeadIntoFolder(item, folderName) {
+  const existing = duplicate(item);
+  if (existing) {
+    if (folderName && !existing.folder) existing.folder = folderName;
+    return false;
+  }
+  const copy = { ...item, id: item.id || crypto.randomUUID(), folder: folderName || item.folder || '', savedAt: Date.now(), threads: [] };
+  delete copy.scanning;
+  delete copy.scanned;
+  leads.unshift(copy);
+  return true;
+}
+
+function scheduleAutoPersist(immediate = false) {
+  if (autoPersistTimer) { clearTimeout(autoPersistTimer); autoPersistTimer = null; }
+  if (immediate) {
+    persist();
+    return;
+  }
+  autoPersistTimer = setTimeout(() => {
+    autoPersistTimer = null;
+    persist();
+  }, 1200);
+}
+
+function makeLeadScorePill(lead) {
+  const s = scoreLead(lead, settings, getUserTierLevel());
+  const tone = s.score >= 82 ? 'hot' : s.score >= 68 ? 'warm' : s.score >= 50 ? 'qual' : 'cold';
+  const pill = create('span', `${s.score} ${s.grade} · ${s.label}`, `score-pill ${tone}`);
+  if (s.reasons?.length) pill.title = s.reasons.join(' | ');
+  return { pill, scoreObj: s };
+}
+
+function openColdCallCockpit(lead, onAfterCall = null) {
+  const pb = generateColdCallPlaybook(lead, settings);
+  const box = create('div', '', 'stack');
+
+  const dialBar = create('div', '', 'promo-redeem-bar');
+  const phoneCopy = create('div');
+  phoneCopy.append(
+    create('strong', `${lead.name}${lead.roleTitle ? ` · ${lead.roleTitle}` : ''}`),
+    create('div', lead.phone ? `Direct Business Phone: ${lead.phone}` : 'No phone number saved yet — add phone in Edit Lead or check website.', 'small')
+  );
+  const dialActs = create('div', '', 'actions');
+  if (lead.phone) {
+    const telHref = 'tel:' + lead.phone.replace(/[^\d+]/g, '');
+    const telBtn = create('a', '', 'btn-soft');
+    telBtn.href = telHref;
+    telBtn.style.cssText = 'text-decoration:none;padding:9px 14px;border-radius:10px;font-weight:650;display:inline-flex;align-items:center;gap:6px';
+    telBtn.append(iconEl('phone', 15), document.createTextNode('1-Click Device / Softphone Call'));
+    dialActs.append(telBtn);
+
+    dialActs.append(btnWithIcon('zap', 'Dial via Twilio Bridge', async e => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      try {
+        await api('/api/calls/twilio-dial', { toPhone: lead.phone });
+        report(`Twilio is ringing your phone now to bridge ${lead.name}!`);
+      } catch (err) {
+        report(err.message, true);
+      } finally {
+        b.disabled = false;
+      }
+    }));
+  }
+  dialBar.append(phoneCopy, dialActs);
+
+  const scriptBox = create('div', '', 'call-script-box');
+  for (const [stepTitle, text] of [
+    ['1. Pattern-Interrupt Opener', pb.opener],
+    ['2. Specific Observation Hook', pb.hook],
+    ['3. Discovery Question', pb.qualifyQuestion],
+    ['4. 10-Min Screen-Share Close', pb.closeCta],
+    ['Voicemail Script (If No Answer)', pb.voicemail]
+  ]) {
+    const row = create('div', '', 'call-script-step');
+    row.append(create('small', stepTitle), create('div', text));
+    scriptBox.append(row);
+  }
+
+  const objTitle = create('strong', 'Live Objection-Handling Battlecards');
+  const objGrid = create('div', '', 'battlecard-grid');
+  for (const ob of pb.objections) {
+    const c = create('div', '', 'battlecard');
+    c.append(create('strong', ob.objection), create('div', ob.response));
+    objGrid.append(c);
+  }
+
+  const logTitle = create('strong', 'Log Call Outcome (Updates Phone Verification & Sequence)');
+  const notesIn = field('Call Notes (Optional)', 'callNotes', '', { placeholder: 'Spoke with manager, sending audit report for Thursday 2pm…' });
+  const outcomeBar = create('div', '', 'actions');
+  const outcomes = [
+    ['booked_meeting', 'Booked Meeting', ''],
+    ['connected_followup', 'Connected · Follow Up', 'btn-soft'],
+    ['voicemail', 'Left Voicemail', true],
+    ['no_answer', 'No Answer', true],
+    ['wrong_number', 'Wrong Number', 'danger']
+  ];
+  for (const [code, lbl, styleCls] of outcomes) {
+    outcomeBar.append(button(lbl, async () => {
+      if (!Array.isArray(lead.callHistory)) lead.callHistory = [];
+      lead.callHistory.unshift({
+        outcome: code,
+        label: lbl,
+        notes: notesIn.lastChild.value.trim(),
+        time: new Date().toISOString()
+      });
+      if (code === 'booked_meeting') lead.classification = 'interested';
+      if (code === 'wrong_number') lead.phoneStatus = 'invalid_phone';
+      else if (code === 'booked_meeting' || code === 'connected_followup') lead.phoneStatus = 'verified_phone';
+      await api('/api/calls/log', {
+        outcome: code,
+        phone: lead.phone || '',
+        website: lead.website || '',
+        name: lead.name || ''
+      }).catch(() => {});
+      persist();
+      dialog.close();
+      if (onAfterCall) onAfterCall(code);
+      report(`Logged call outcome (${lbl}) for ${lead.name}.`);
+    }, styleCls));
+  }
+
+  box.append(dialBar, scriptBox, objTitle, objGrid, logTitle, notesIn, outcomeBar);
+  show(`Cold Call Cockpit: ${lead.name}`, box);
+}
+
+function hasLinkedSocials(lead = {}) {
+  return Boolean(lead.facebook || lead.instagram || lead.twitter || lead.linkedin || lead.youtube || lead.tiktok);
+}
+
+function getLeadPerformanceScore(lead = {}) {
+  if (lead.auditReport?.overallScore !== undefined) return Number(lead.auditReport.overallScore);
+  // Estimate baseline health score from signals if full audit hasn't been run yet
+  if (!lead.website) return 25;
+  const sig = lead.signals || {};
+  let score = 85;
+  if (sig.https === false) score -= 20;
+  if (sig.hasMetaDescription === false) score -= 12;
+  if (sig.hasBookingOrForm === false) score -= 12;
+  if (sig.hasChatWidget === false) score -= 8;
+  if (sig.hasAnalytics === false) score -= 8;
+  if (!hasLinkedSocials(lead)) score -= 10;
+  return Math.max(20, score);
+}
+
+function matchesOpportunityFilter(lead, mode) {
+  if (!mode) return true;
+  const rank = Number(lead.searchRank) || 0;
+  const perfScore = getLeadPerformanceScore(lead);
+  const ttfb = Number(lead.auditReport?.ttfbMs) || 0;
+  const sig = lead.signals || {};
+  const ratingNum = parseFloat(lead.rating);
+
+  if (mode === 'persona-match') {
+    const { activeModules } = getCurrentPersonaState();
+    let matched = false;
+    if (activeModules.has('web_tech')) {
+      if (!lead.website || perfScore < 78 || ttfb > 750 || sig.https === false || (lead.auditReport?.counts?.critical || 0) >= 1) matched = true;
+    }
+    if (activeModules.has('ads_funnel')) {
+      if (!lead.website || sig.hasAnalytics === false || sig.hasBookingOrForm === false || sig.hasChatWidget === false) matched = true;
+    }
+    if (activeModules.has('seo_local')) {
+      if (rank >= 11 || sig.hasMetaDescription === false || !lead.rating || (!Number.isNaN(ratingNum) && ratingNum < 4.4)) matched = true;
+    }
+    if (activeModules.has('social_brand')) {
+      if (!hasLinkedSocials(lead)) matched = true;
+    }
+    if (activeModules.has('ecommerce_cro')) {
+      if (lead.platform === 'Shopify' || lead.platform === 'WooCommerce' || !signals?.hasReviewsApp) matched = true;
+    }
+    return matched;
+  }
+
+  if (mode === 'bad-rank') return rank >= 11;
+  if (mode === 'very-low-rank') return rank >= 21;
+  if (mode === 'bad-performance') {
+    return !lead.website
+      || perfScore < 75
+      || ttfb > 750
+      || (lead.auditReport?.scores?.performance !== undefined && lead.auditReport.scores.performance < 75)
+      || (lead.auditReport?.counts?.critical || 0) >= 1
+      || sig.https === false
+      || sig.hasMetaDescription === false;
+  }
+  if (mode === 'no-website') return !lead.website;
+  if (mode === 'rented-platform') {
+    return ['link_in_bio', 'directory', 'social_only'].includes(lead.channelMeta?.channel)
+      || sig.rentedPlatformOnly === true
+      || classifyRentedOrIntermediaryUrl(lead.website).isIntermediary;
+  }
+  if (mode === 'new-domain') {
+    return ['new_domain', 'launch'].includes(lead.channelMeta?.channel);
+  }
+  if (mode === 'hiring-intent') {
+    return Boolean(lead.redditMeta) || ['job_board', 'ad_funnel'].includes(lead.channelMeta?.channel);
+  }
+  if (mode === 'visitor-hit') return (Array.isArray(lead.visitorHits) && lead.visitorHits.length > 0) || Number(lead.visitorCount) > 0;
+  if (mode === 'verified-email') return Boolean(lead.email) && (lead.emailStatus === 'verified_active' || lead.emailStatus === 'mx_valid' || lead.mxValid === true);
+  if (mode === 'no-socials') return !hasLinkedSocials(lead);
+  if (mode === 'no-lead-capture') return !lead.website || sig.hasBookingOrForm === false || sig.hasChatWidget === false;
+  if (mode === 'low-rating') return !lead.rating || (!Number.isNaN(ratingNum) && ratingNum < 4.2);
+  return true;
+}
+
+function getFilteredLeads() {
+  const query = norm($('#filter-query')?.value || $('#global-search')?.value);
+  const statusFilter = $('#filter-status')?.value || '';
+  const oppFilter = $('#filter-opportunity')?.value || '';
+  const platformFilter = $('#filter-platform')?.value || '';
+  const sortOrder = $('#filter-sort')?.value || 'recent';
+
+  const filtered = leads.filter(lead => {
+    const folderLabel = (lead.folder || '').trim() || 'General / Manual';
+    if (selectedLeadFolder && folderLabel !== selectedLeadFolder) return false;
+    const status = leadStatus(lead);
+    if (statusFilter && status !== statusFilter) return false;
+    if (!matchesOpportunityFilter(lead, oppFilter)) return false;
+    if (platformFilter && (lead.platform || '') !== platformFilter) return false;
+    if (!query) return true;
+    const haystack = [lead.name, lead.industry, lead.city, lead.email, lead.phone, lead.address, lead.about, lead.platform, lead.folder]
+      .map(norm)
+      .join(' ');
+    return haystack.includes(query);
+  });
+
+  if (sortOrder === 'name') {
+    filtered.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  } else if (sortOrder === 'ai-score') {
+    filtered.sort((a, b) => scoreLead(b, settings, getUserTierLevel()).score - scoreLead(a, settings, getUserTierLevel()).score);
+  } else if (sortOrder === 'intent-surge') {
+    filtered.sort((a, b) => computeIntentSignals(b).surgeScore - computeIntentSignals(a).surgeScore);
+  } else if (sortOrder === 'worst-rank') {
+    filtered.sort((a, b) => (Number(b.searchRank) || 0) - (Number(a.searchRank) || 0));
+  } else if (sortOrder === 'worst-audit') {
+    filtered.sort((a, b) => getLeadPerformanceScore(a) - getLeadPerformanceScore(b));
+  } else if (sortOrder === 'due') {
+    filtered.sort((a, b) => {
+      if (!a.due && !b.due) return 0;
+      if (!a.due) return 1;
+      if (!b.due) return -1;
+      return a.due.localeCompare(b.due);
+    });
+  }
+  return filtered;
+}
+
+function deleteLead(lead) {
+  const idx = leads.findIndex(item => item.id === lead.id);
+  if (idx === -1) return;
+  leads.splice(idx, 1);
+  if (activeBusinessId === lead.id) {
+    activeBusinessId = leads[idx]?.id || leads[idx - 1]?.id || null;
+    if (!activeBusinessId && location.hash === '#business') location.hash = '#leads';
+  }
+  persist();
+  if (results.length) renderResults();
+  report(`Removed ${lead.name} from saved leads.`);
+}
+
+function renderLeads() {
+  const missingWithWebsite = leads.filter(lead => !lead.email && lead.website).length;
+  const enrichAllBtn = $('#enrich-all');
+  if (enrichAllBtn) {
+    enrichAllBtn.disabled = enrichingAll || missingWithWebsite === 0;
+    enrichAllBtn.textContent = enrichingAll
+      ? 'Finding emails…'
+      : missingWithWebsite
+        ? `Find missing emails (${missingWithWebsite})`
+        : 'Find missing emails';
+  }
+  const exportBtn = $('#export');
+  if (exportBtn) exportBtn.disabled = leads.length === 0;
+
+  const kpiGrid = $('#leads-kpi-grid');
+  if (kpiGrid) {
+    const withEmail = leads.filter(l => l.email).length;
+    const verifiedPct = leads.length ? Math.round((withEmail / leads.length) * 100) : 0;
+    const inPipeline = leads.filter(l => (l.threads?.length || 0) > 0 || l.replied).length;
+    const makeKpi = (icoName, val, lbl, filterVal, amber = false) => {
+      const card = create('article', '', 'surface kpi-card');
+      const ico = create('div', '', 'kpi-ico' + (amber ? ' amber' : ''));
+      ico.append(iconEl(icoName, 24));
+      card.append(ico, create('strong', String(val)), create('small', lbl));
+      card.onclick = () => { $('#filter-status').value = filterVal; leadsPage = 1; renderLeads(); };
+      return card;
+    };
+    kpiGrid.replaceChildren(
+      makeKpi('users', leads.length, 'Total Saved', ''),
+      makeKpi('star', `${verifiedPct}%`, 'Verified Rate', 'New', true),
+      makeKpi('mail', withEmail, 'With Email', 'New'),
+      makeKpi('folder', inPipeline, 'In Pipeline', 'Contacted')
+    );
+  }
+
+  // Render Saved Search Folders bar
+  const foldersEl = $('#leads-folders');
+  if (foldersEl) {
+    const folderMap = new Map();
+    for (const l of leads) {
+      const fName = (l.folder || '').trim() || 'General / Manual';
+      const entry = folderMap.get(fName) || { name: fName, count: 0, latest: 0 };
+      entry.count++;
+      entry.latest = Math.max(entry.latest, Number(l.savedAt) || 0);
+      folderMap.set(fName, entry);
+    }
+    const folderList = [...folderMap.values()].sort((a, b) => b.latest - a.latest);
+    if (selectedLeadFolder && !folderMap.has(selectedLeadFolder)) selectedLeadFolder = '';
+
+    if (folderList.length > 0) {
+      foldersEl.hidden = false;
+      const fHead = create('div', '', 'folders-head');
+      const fTitle = create('strong');
+      fTitle.append(iconEl('folder', 15), document.createTextNode(`Search Folders (${folderList.length})`));
+      const fHeadRight = create('div', '', 'actions');
+      fHeadRight.append(
+        create('span', 'Every search from Find Businesses is automatically saved into its own folder.', 'small'),
+        btnWithIcon('sparkles', selectedLeadFolder ? `Research "${selectedLeadFolder}"` : 'Research a folder…', () => {
+          openFolderResearchModal(selectedLeadFolder || folderList[0]?.name || '');
+        }, 'btn-soft', 14)
+      );
+      fHead.append(fTitle, fHeadRight);
+
+      const fGrid = create('div', '', 'folders-grid');
+      const allChip = create('button', '', 'folder-chip' + (!selectedLeadFolder ? ' active' : ''));
+      allChip.type = 'button';
+      allChip.append(iconEl('folder', 14), document.createTextNode('All Leads'), create('span', String(leads.length), 'folder-cnt'));
+      allChip.onclick = () => { selectedLeadFolder = ''; leadsPage = 1; renderLeads(); };
+      fGrid.append(allChip);
+
+      folderList.forEach((f, idx) => {
+        const isLockedFolder = idx >= 1 && getUserTierLevel() < 2;
+        const chip = create('button', '', 'folder-chip' + (selectedLeadFolder === f.name ? ' active' : ''));
+        chip.type = 'button';
+        chip.append(
+          iconEl(isLockedFolder ? 'lock' : 'folder', 14),
+          document.createTextNode(f.name + (isLockedFolder ? ' [Starter+]' : '')),
+          create('span', String(f.count), 'folder-cnt')
+        );
+        chip.onclick = () => {
+          if (isLockedFolder && !requireTier(2, 'Unlimited Search Folders', 'Organize every industry and city search into unlimited dedicated folders on Silver (Starter) and above.')) {
+            return;
+          }
+          selectedLeadFolder = f.name;
+          leadsPage = 1;
+          renderLeads();
+        };
+        fGrid.append(chip);
+      });
+      foldersEl.replaceChildren(fHead, fGrid);
+    } else {
+      foldersEl.hidden = true;
+    }
+  }
+
+  // Render Mobile Quick Opportunity Filter Pills (Scrollable left/right with ‹ / › arrows)
+  const mobOppEl = $('#leads-mob-opp-pills');
+  if (mobOppEl) {
+    const curOpp = $('#filter-opportunity')?.value || '';
+    const { persona, addedTools } = getCurrentPersonaState();
+    const pillsDef = [
+      ['', 'All Leads'],
+      ['persona-match', `Best for ${persona.label}${addedTools.length ? ` (+${addedTools.length})` : ''}`],
+      ['bad-rank', 'Rank #11+'],
+      ['bad-performance', 'Audit <75'],
+      ['no-website', 'No Website'],
+      ['no-socials', 'No Socials']
+    ];
+    const leftBtn = create('button', '', 'tabs-scroll-btn');
+    leftBtn.type = 'button';
+    leftBtn.setAttribute('aria-label', 'Scroll opportunity filters left');
+    leftBtn.append(iconEl('chevronLeft', 15));
+
+    const track = create('div', '', 'mob-opp-track');
+    track.setAttribute('role', 'tablist');
+
+    const rightBtn = create('button', '', 'tabs-scroll-btn');
+    rightBtn.type = 'button';
+    rightBtn.setAttribute('aria-label', 'Scroll opportunity filters right');
+    rightBtn.append(iconEl('chevronRight', 15));
+
+    let activePillEl = null;
+    pillsDef.forEach(([val, lbl]) => {
+      const isAct = curOpp === val;
+      const b = create('button', lbl, 'mob-opp-pill' + (isAct ? ' active' : ''));
+      b.type = 'button';
+      b.onclick = () => {
+        if (val && !requireTier(2, 'Bad Ranking & Website Performance Filters', 'Filter saved leads by Rank #11+, Audit <75, missing website, or no social presence on Silver (Starter) and above.')) {
+          return;
+        }
+        if ($('#filter-opportunity')) $('#filter-opportunity').value = val;
+        leadsPage = 1;
+        renderLeads();
+      };
+      if (isAct) activePillEl = b;
+      track.append(b);
+    });
+
+    const syncOppArrows = () => {
+      const maxScroll = Math.max(0, track.scrollWidth - track.clientWidth);
+      leftBtn.disabled = track.scrollLeft <= 2;
+      rightBtn.disabled = track.scrollLeft >= maxScroll - 2;
+      leftBtn.style.opacity = leftBtn.disabled ? '0.35' : '1';
+      rightBtn.style.opacity = rightBtn.disabled ? '0.35' : '1';
+    };
+    leftBtn.onclick = () => { track.scrollBy({ left: -170, behavior: 'smooth' }); };
+    rightBtn.onclick = () => { track.scrollBy({ left: 170, behavior: 'smooth' }); };
+    track.addEventListener('scroll', syncOppArrows, { passive: true });
+    track.addEventListener('wheel', (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        track.scrollLeft += e.deltaY;
+      }
+    }, { passive: false });
+
+    mobOppEl.replaceChildren(leftBtn, track, rightBtn);
+    requestAnimationFrame(() => {
+      if (activePillEl && curOpp) {
+        activePillEl.scrollIntoView({ behavior: 'auto', inline: 'center', block: 'nearest' });
+      }
+      syncOppArrows();
+    });
+  }
+
+  const filtered = getFilteredLeads();
+  const summary = $('#lead-summary');
+  if (summary) {
+    if (!leads.length) {
+      summary.textContent = 'No saved leads yet.';
+    } else if (selectedLeadFolder) {
+      const metaBar = create('div', '', 'table-meta-bar');
+      metaBar.append(create('span', `Folder "${selectedLeadFolder}" · Showing ${filtered.length} lead${filtered.length === 1 ? '' : 's'} — click any business row to open its full dossier.`));
+      const metaActs = create('div', '', 'actions');
+      metaActs.append(
+        btnWithIcon('sparkles', 'Research this folder', () => openFolderResearchModal(selectedLeadFolder)),
+        button('Show All Folders', () => { selectedLeadFolder = ''; leadsPage = 1; renderLeads(); }, true),
+        button('Delete Folder', () => {
+          const toDelete = selectedLeadFolder;
+          const before = leads.length;
+          leads = leads.filter(l => ((l.folder || '').trim() || 'General / Manual') !== toDelete);
+          const removed = before - leads.length;
+          selectedLeadFolder = '';
+          leadsPage = 1;
+          persist();
+          report(`Deleted folder "${toDelete}" (${removed} lead${removed === 1 ? '' : 's'} removed).`);
+        }, 'danger')
+      );
+      metaBar.append(metaActs);
+      summary.replaceChildren(metaBar);
+    } else {
+      summary.textContent = `Showing ${filtered.length} of ${leads.length} saved lead${leads.length === 1 ? '' : 's'} — click any business row to open its full dossier.`;
+    }
+  }
+
+  const leadsPaginationEl = $('#leads-pagination');
+  if (!filtered.length) {
+    if (leadsPaginationEl) leadsPaginationEl.hidden = true;
+    $('#lead-list').replaceChildren(empty('bookmark', leads.length ? 'No matching leads' : 'No leads yet',
+      leads.length ? 'Try clearing or changing your search and status filters.' : 'Save a business from Find Businesses or add a contact manually.'));
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  if (leadsPage > totalPages) leadsPage = totalPages;
+  if (leadsPage < 1) leadsPage = 1;
+  const pageLeads = filtered.slice((leadsPage - 1) * pageSize, leadsPage * pageSize);
+
+  const wrap = create('div', '', 'data-table-wrap');
+  const table = create('table', '', 'data-table');
+  const thead = create('thead');
+  thead.innerHTML = '<tr><th>Business</th><th>Industry &amp; Ranking</th><th>Status</th><th>Performance &amp; Platform</th><th>Actions</th></tr>';
+  const tbody = create('tbody');
+  const mobCards = create('div', '', 'mob-lead-cards');
+
+  for (const lead of pageLeads) {
+    const status = leadStatus(lead);
+    const { activeModules } = getCurrentPersonaState();
+    const sig = lead.signals || {};
+    const perfScore = lead.website ? getLeadPerformanceScore(lead) : null;
+    const scoreClass = perfScore !== null ? (perfScore < 60 ? 'pill warn' : perfScore < 78 ? 'pill wait' : 'pill') : '';
+
+    // Desktop table row
+    const tr = create('tr', '', 'clickable-row');
+    tr.onclick = () => openBusinessPage(lead);
+
+    const tdBiz = create('td');
+    const bizBox = create('div', '', 'cell-biz');
+    const bizText = create('div');
+    bizText.append(
+      create('strong', lead.name),
+      create('small', [lead.city, lead.email || 'No email', lead.phone].filter(Boolean).join(' · '))
+    );
+    bizBox.append(makeAvatar(lead), bizText);
+    tdBiz.append(bizBox);
+
+    const tdInd = create('td');
+    tdInd.append(create('div', lead.industry || '—'));
+    const rankRow = create('div', '', 'actions');
+    rankRow.style.marginTop = '4px';
+    if (lead.searchRank) {
+      const rankTone = lead.searchRank >= 21 ? 'pill warn' : lead.searchRank >= 11 ? 'pill wait' : 'pill neutral';
+      rankRow.append(create('span', `Rank #${lead.searchRank}`, rankTone));
+    }
+    if (lead.rating) {
+      const rNum = parseFloat(lead.rating);
+      rankRow.append(create('span', `★ ${lead.rating}`, (!Number.isNaN(rNum) && rNum < 4.2) ? 'pill wait' : 'pill neutral'));
+    }
+    if (rankRow.childNodes.length) tdInd.append(rankRow);
+
+    const tdStatus = create('td');
+    const stGroup = create('div', '', 'actions');
+    const { pill: aiScorePill, scoreObj } = makeLeadScorePill(lead);
+    stGroup.append(aiScorePill, create('span', status, statusPillClass(status)));
+    if (scoreObj.intent.surgeLevel !== 'Baseline') {
+      stGroup.append(create('span', scoreObj.intent.signals[0]?.label || scoreObj.intent.surgeLevel, 'intent-pill'));
+    }
+    if (lead.emailStatus === 'verified_active') stGroup.append(create('span', 'Reply-Verified', 'verify-pill verified'));
+    else if (lead.mxValid || lead.emailStatus === 'mx_valid') stGroup.append(create('span', 'MX Valid', 'verify-pill verified'));
+    else if (lead.emailStatus === 'bounced' || lead.classification === 'bounced') stGroup.append(create('span', 'Bounced', 'verify-pill bounced'));
+    if (lead.jobChangeAlert) stGroup.append(create('span', 'Job Change Alert', 'verify-pill bounced'));
+    if (lead.aiBrief) {
+      const aiPill = create('span', '', 'pill');
+      aiPill.append(iconEl('sparkles', 12), document.createTextNode('AI Pitch'));
+      stGroup.append(aiPill);
+    }
+    tdStatus.append(stGroup);
+
+    const tdPlat = create('td');
+    const platWrap = create('div', '', 'actions');
+
+    if (lead.platform && lead.platform !== 'Custom / Website') platWrap.append(create('span', lead.platform, 'pill neutral'));
+    else if (!lead.website) platWrap.append(create('span', 'No Website', 'pill warn'));
+    else platWrap.append(create('span', (lead.source || '').includes('bing') ? 'Bing Maps' : 'Website', 'small'));
+
+    if (lead.website && (activeModules.has('web_tech') || activeModules.has('ecommerce_cro') || activeModules.has('seo_local'))) {
+      const labelPrefix = lead.auditReport ? 'Audit' : 'Est.';
+      platWrap.append(create('span', `${labelPrefix} ${perfScore}/100`, scoreClass));
+      if (activeModules.has('web_tech') && lead.auditReport?.ttfbMs > 800) {
+        platWrap.append(create('span', `Slow ${lead.auditReport.ttfbMs}ms`, 'pill warn'));
+      }
+    }
+    if (activeModules.has('ads_funnel') && lead.website) {
+      if (sig.hasAnalytics === false) platWrap.append(create('span', 'No Ad Pixels', 'pill warn'));
+      if (sig.hasBookingOrForm === false) platWrap.append(create('span', 'No Lead Form', 'pill wait'));
+    }
+    if (activeModules.has('social_brand') && !hasLinkedSocials(lead)) {
+      platWrap.append(create('span', 'No Socials', 'pill wait'));
+    }
+    if (activeModules.has('ecommerce_cro') && (lead.platform === 'Shopify' || lead.platform === 'WooCommerce') && !sig.hasReviewsApp) {
+      platWrap.append(create('span', 'No Review App', 'pill wait'));
+    }
+    if (lead.folder && !selectedLeadFolder) {
+      const fPill = create('span', '', 'pill neutral');
+      fPill.append(iconEl('folder', 11), document.createTextNode(lead.folder));
+      platWrap.append(fPill);
+    }
+    tdPlat.append(platWrap);
+
+    const tdAct = create('td');
+    const actGroup = create('div', '', 'actions');
+    actGroup.onclick = e => e.stopPropagation();
+    actGroup.append(
+      button('View', () => openBusinessPage(lead), 'btn-soft'),
+      button('Email', () => compose(lead)),
+      button('Call', () => openColdCallCockpit(lead), 'btn-soft'),
+      button('Edit', () => editLead(lead), true),
+      button('Delete', () => deleteLead(lead), 'danger')
+    );
+    tdAct.append(actGroup);
+
+    tr.append(tdBiz, tdInd, tdStatus, tdPlat, tdAct);
+    tbody.append(tr);
+
+    // Mobile Lead Card (Screen 1)
+    const mCard = create('article', '', 'mob-lead-card');
+    mCard.onclick = () => openBusinessPage(lead);
+    const mHead = create('div', '', 'mob-lead-head');
+    const mMeta = create('div', '', 'mob-lead-meta');
+    mMeta.append(
+      create('strong', lead.name),
+      create('small', [lead.industry, lead.city, lead.email || 'No email'].filter(Boolean).join(' · '))
+    );
+    mHead.append(makeAvatar(lead), mMeta);
+
+    const mPills = create('div', '', 'mob-lead-pills');
+    if (lead.searchRank) {
+      mPills.append(create('span', `Rank #${lead.searchRank}`, lead.searchRank >= 21 ? 'pill warn' : lead.searchRank >= 11 ? 'pill wait' : 'pill neutral'));
+    }
+    if (lead.website) {
+      mPills.append(create('span', `${lead.auditReport ? 'Audit' : 'Est.'} ${perfScore}/100`, scoreClass));
+    } else {
+      mPills.append(create('span', 'No Website', 'pill warn'));
+    }
+    if (lead.platform && lead.platform !== 'Custom / Website') {
+      mPills.append(create('span', lead.platform, lead.platform === 'Shopify' ? 'pill' : 'pill neutral'));
+    }
+    if (lead.auditReport?.ttfbMs > 800) {
+      mPills.append(create('span', `Slow ${lead.auditReport.ttfbMs}ms`, 'pill wait'));
+    }
+    if (lead.aiBrief) {
+      mPills.append(create('span', 'AI Pitch', 'pill'));
+    } else if (status !== 'New') {
+      mPills.append(create('span', status, statusPillClass(status)));
+    }
+
+    const mActs = create('div', '', 'mob-lead-actions');
+    mActs.onclick = e => e.stopPropagation();
+    mActs.append(
+      button('Open Dossier', () => openBusinessPage(lead), 'btn-soft'),
+      button('Email', () => compose(lead))
+    );
+    mCard.append(mHead, mPills, mActs);
+    mobCards.append(mCard);
+  }
+  table.append(thead, tbody);
+  wrap.append(table);
+  $('#lead-list').replaceChildren(wrap, mobCards);
+
+  renderPagination(leadsPaginationEl, leadsPage, totalPages, filtered.length, newPage => {
+    leadsPage = newPage;
+    renderLeads();
+    $('#lead-list').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+}
+
+/* ---------------- BUSINESS DOSSIER (Figma Tabbed Layout) ---------------- */
+function kvItem(label, valueNodeOrText) {
+  const box = create('div', '', 'kv-item');
+  box.append(create('small', label));
+  const val = create('div');
+  if (valueNodeOrText instanceof Node) val.append(valueNodeOrText);
+  else val.textContent = valueNodeOrText || 'Not listed';
+  box.append(val);
+  return box;
+}
+
+function buildHealthRingSvg(score = 75) {
+  const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
+  const color = safeScore >= 80 ? '#059669' : safeScore >= 55 ? '#d97706' : '#dc2626';
+  const r = 30;
+  const circ = 2 * Math.PI * r;
+  const filled = (safeScore / 100) * circ;
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 76 76');
+  svg.setAttribute('class', 'health-ring-svg');
+  svg.innerHTML =
+    `<circle cx="38" cy="38" r="${r}" fill="none" stroke="#e6eeec" stroke-width="7"/>` +
+    `<circle cx="38" cy="38" r="${r}" fill="none" stroke="${color}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${filled.toFixed(1)} ${circ.toFixed(1)}" transform="rotate(-90 38 38)"/>` +
+    `<text x="38" y="42" text-anchor="middle" font-size="16" font-weight="800" fill="#0f2a2e">${safeScore}</text>`;
+  return svg;
+}
+
+function renderBusinessPage() {
+  const container = $('#business-detail');
+  if (!container) return;
+  const currentIndex = leads.findIndex(item => item.id === activeBusinessId);
+  const lead = currentIndex !== -1 ? leads[currentIndex] : leads[0];
+  if (!lead) {
+    container.replaceChildren(
+      empty('building', 'No business selected', 'Choose a business from Saved Leads or Find Businesses to open its Business Dossier.')
+    );
+    return;
+  }
+  const leadIndex = currentIndex !== -1 ? currentIndex : 0;
+  activeBusinessId = lead.id;
+
+  const status = leadStatus(lead);
+  const navBar = create('div', '', 'heading dossier-desktop-nav');
+
+  // Mobile Focused Sticky Dossier Top Bar (Screen 2)
+  const mobDossierBar = create('div', '', 'mob-dossier-bar');
+  const mobBarLeft = create('div', '', 'mob-dossier-bar-left');
+  const mobDossierBack = create('button', '', 'inbox-mob-back');
+  mobDossierBack.type = 'button';
+  mobDossierBack.setAttribute('aria-label', 'Back to Saved Leads');
+  mobDossierBack.append(iconEl('chevronLeft', 18));
+  mobDossierBack.onclick = () => { location.hash = '#leads'; };
+  const mobBarTitle = create('div', '', 'mob-dossier-bar-title');
+  mobBarTitle.append(
+    create('strong', lead.name),
+    create('small', [lead.industry, lead.city].filter(Boolean).join(' · ') || lead.email || 'Saved Lead')
+  );
+  mobBarLeft.append(mobDossierBack, makeAvatar(lead), mobBarTitle);
+  const mobEmailBtn = button('Email', () => compose(lead), 'mob-email-btn');
+  mobDossierBar.append(mobBarLeft, mobEmailBtn);
+  const queueLeft = create('div', '', 'actions');
+  const backBtn = btnWithIcon('chevronLeft', 'Saved Leads', () => { location.hash = '#leads'; }, true);
+  const prevBtn = button('Prev', () => { if (leadIndex > 0) { activeBusinessId = leads[leadIndex - 1].id; renderBusinessPage(); } }, true);
+  prevBtn.disabled = leadIndex <= 0;
+  const nextBtn = button(`Next (${leadIndex + 1}/${leads.length})`, () => { if (leadIndex < leads.length - 1) { activeBusinessId = leads[leadIndex + 1].id; renderBusinessPage(); } }, true);
+  nextBtn.disabled = leadIndex >= leads.length - 1;
+  queueLeft.append(backBtn, prevBtn, nextBtn);
+
+  const queueRight = create('div', '', 'actions');
+  if (lead.website) {
+    queueRight.append(
+      btnWithIcon('sparkles', 'Website Audit', () => { dossierTab = 'audit'; renderBusinessPage(); }, 'btn-soft'),
+      btnWithIcon('refresh', 'Comb Site', event => enrichItemEmail(lead, event.currentTarget), true)
+    );
+  }
+  queueRight.append(
+    btnWithIcon('phone', 'Call & Script', () => openColdCallCockpit(lead), 'btn-soft'),
+    btnWithIcon('mail', 'Draft Email', () => compose(lead)),
+    button('Delete', () => deleteLead(lead), 'danger')
+  );
+  navBar.append(queueLeft, queueRight);
+
+  // Header Split Grid (Hero Card + Contact Info Card)
+  const headerGrid = create('div', '', 'dossier-header-grid');
+  const heroCard = create('article', '', 'surface dossier-hero-card');
+  const heroText = create('div', '', 'stack');
+  heroText.style.gap = '6px';
+  const pills = create('div', '', 'actions');
+  pills.append(create('span', status, statusPillClass(status)));
+  if (lead.platform && lead.platform !== 'Custom / Website') pills.append(create('span', lead.platform, 'pill'));
+  if (lead.industry) pills.append(create('span', lead.industry, 'pill neutral'));
+  if (lead.searchRank) pills.append(create('span', `Bing Rank #${lead.searchRank}`, 'pill wait'));
+  const h1 = create('h1', lead.name);
+  h1.style.margin = '0';
+  h1.style.fontSize = '24px';
+  heroText.append(h1, create('p', lead.siteTitle || lead.about || 'Saved Business Prospect', 'small'), pills);
+  heroCard.append(makeAvatar(lead, true), heroText);
+
+  const contactCard = create('article', '', 'surface dossier-card');
+  contactCard.append(create('h2', 'Contact Information'));
+  const cList = create('div', '', 'stack');
+  cList.style.gap = '9px';
+  const addContactLine = (icoName, contentNodeOrText) => {
+    const row = create('div', '', 'contact-line');
+    row.append(iconEl(icoName, 16));
+    if (contentNodeOrText instanceof Node) row.append(contentNodeOrText);
+    else row.append(document.createTextNode(contentNodeOrText));
+    cList.append(row);
+  };
+  addContactLine('mail', lead.email || 'Needs email');
+  addContactLine('phone', lead.phone || 'No phone listed');
+  addContactLine('mapPin', [lead.address, lead.city].filter(Boolean).join(', ') || 'Location not listed');
+  addContactLine('globe', website(lead.website, lead.website) || 'No website listed');
+  contactCard.append(cList);
+  headerGrid.append(heroCard, contactCard);
+
+  // Quick Persona Bar inside Business Dossier
+  const { persona: activePersona, addedTools: activeAddedTools, activeModuleKeys } = getCurrentPersonaState();
+  const personaBar = create('div', '', 'dossier-persona-bar');
+  const pbLeft = create('div', '', 'actions');
+  const pbBadge = create('span', '', 'pill');
+  pbBadge.append(iconEl(activePersona.icon || 'sparkles', 13), document.createTextNode(`Active Persona: ${activePersona.title}`));
+  const pbModules = create('span', `Pitching: ${activeModuleKeys.map(k => PERSONA_TOOL_MODULES[k]?.shortLabel).filter(Boolean).join(' + ')}`, 'small');
+  pbLeft.append(pbBadge, pbModules);
+
+  const pbRight = create('div', '', 'actions');
+  const dossierPersonaSelect = create('select');
+  dossierPersonaSelect.style.cssText = 'width:auto;padding:6px 10px;font-size:12.5px;font-weight:600';
+  for (const p of PERSONA_CATALOG) {
+    dossierPersonaSelect.add(new Option(`Switch: ${p.label}`, p.id, p.id === activePersona.id, p.id === activePersona.id));
+  }
+  dossierPersonaSelect.onchange = () => {
+    switchActivePersona(dossierPersonaSelect.value, { keepAddedTools: false });
+    lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+    if (lead.auditReport) {
+      lead.auditReport.outreach = generateClientOutreach(lead.auditReport, lead, settings, lead.aiExtraContext || '', getUserTierLevel());
+    }
+    persist();
+    renderBusinessPage();
+  };
+  const configToolsBtn = btnWithIcon('settings', `Added Tools (${activeAddedTools.length})`, () => {
+    settingsTab = 'outreach';
+    location.hash = '#settings';
+  }, 'btn-soft', 13);
+  pbRight.append(dossierPersonaSelect, configToolsBtn);
+  personaBar.append(pbLeft, pbRight);
+
+  // Quick Contact Action Strip (1-tap Website, Call, Copy Email, Maps with real SVG icons)
+  const quickContactStrip = create('div', '', 'quick-contact-strip');
+  if (lead.website) {
+    const visitLink = create('a', '', 'quick-contact-chip');
+    visitLink.href = lead.website;
+    visitLink.target = '_blank';
+    visitLink.rel = 'noreferrer';
+    visitLink.append(iconEl('globe', 14), document.createTextNode('Visit Website'), iconEl('externalLink', 12));
+    quickContactStrip.append(visitLink);
+  }
+  if (lead.phone) {
+    const callLink = create('a', '', 'quick-contact-chip');
+    callLink.href = 'tel:' + lead.phone.replace(/[^\d+]/g, '');
+    callLink.append(iconEl('phone', 14), document.createTextNode(lead.phone));
+    quickContactStrip.append(callLink);
+  }
+  if (lead.email) {
+    const copyMailChip = create('button', '', 'quick-contact-chip');
+    copyMailChip.type = 'button';
+    copyMailChip.append(iconEl('mail', 14), document.createTextNode(lead.email));
+    copyMailChip.onclick = async () => {
+      try { await navigator.clipboard.writeText(lead.email); report(`Copied ${lead.email} to clipboard.`); } catch {}
+    };
+    quickContactStrip.append(copyMailChip);
+  }
+  if (lead.source && /^https?:\/\//i.test(lead.source)) {
+    const mapLink = create('a', '', 'quick-contact-chip');
+    mapLink.href = lead.source;
+    mapLink.target = '_blank';
+    mapLink.rel = 'noreferrer';
+    const isRedditSrc = Boolean(lead.redditMeta) || /reddit\.com/i.test(lead.source);
+    mapLink.append(
+      iconEl(isRedditSrc ? 'send' : 'mapPin', 14),
+      document.createTextNode(isRedditSrc ? `Open Reddit Post (r/${lead.redditMeta?.subreddit || 'post'})` : 'Open Listing'),
+      iconEl('externalLink', 12)
+    );
+    quickContactStrip.append(mapLink);
+  }
+
+  // Sub-Navigation Tabs (Horizontally scrollable left/right with real Lucide SVG icons)
+  const tabsShell = create('div', '', 'dossier-tabs-shell');
+  const scrollLeftBtn = create('button', '', 'tabs-scroll-btn');
+  scrollLeftBtn.type = 'button';
+  scrollLeftBtn.setAttribute('aria-label', 'Scroll tabs left');
+  scrollLeftBtn.append(iconEl('chevronLeft', 15));
+
+  const tabsBar = create('div', '', 'dossier-tabs');
+  const tabDefs = [
+    ['overview', 'building', 'Overview'],
+    ['audit', 'shieldCheck', `Website Audit${lead.auditReport ? ` (${lead.auditReport.overallScore}/100)` : ''}`],
+    ['solution', 'layers', 'Solution Pack & Phases'],
+    ['tech', 'code', 'Tech Stack'],
+    ['socials', 'share2', 'Social Links'],
+    ['insights', 'clock', 'Insights & History'],
+    ['ai', 'sparkles', 'AI Analysis']
+  ];
+  let activeTabEl = null;
+  for (const [key, icoName, label] of tabDefs) {
+    const t = create('button', '', 'dossier-tab' + (dossierTab === key ? ' active' : ''));
+    t.type = 'button';
+    t.append(iconEl(icoName, 15), document.createTextNode(label));
+    t.onclick = () => { dossierTab = key; renderBusinessPage(); };
+    if (dossierTab === key) activeTabEl = t;
+    tabsBar.append(t);
+  }
+
+  const scrollRightBtn = create('button', '', 'tabs-scroll-btn');
+  scrollRightBtn.type = 'button';
+  scrollRightBtn.setAttribute('aria-label', 'Scroll tabs right');
+  scrollRightBtn.append(iconEl('chevronRight', 15));
+
+  scrollLeftBtn.onclick = () => { tabsBar.scrollBy({ left: -180, behavior: 'smooth' }); };
+  scrollRightBtn.onclick = () => { tabsBar.scrollBy({ left: 180, behavior: 'smooth' }); };
+  tabsShell.append(scrollLeftBtn, tabsBar, scrollRightBtn);
+  requestAnimationFrame(() => {
+    if (activeTabEl) activeTabEl.scrollIntoView({ behavior: 'instant', inline: 'center', block: 'nearest' });
+  });
+
+  const contentWrap = create('div');
+
+  if (dossierTab === 'overview') {
+    const makeCardHead = (icoName, titleText, tone = '', rightNode = null) => {
+      const h = create('div', '', 'dossier-card-head');
+      const t = create('div', '', 'dossier-card-title');
+      const ic = create('span', '', `dossier-card-ico ${tone}`);
+      ic.append(iconEl(icoName, 16));
+      t.append(ic, create('h2', titleText));
+      h.append(t);
+      if (rightNode) h.append(rightNode);
+      return h;
+    };
+
+    // AI Lead Score, Buyer Intent & Contact Verification Banner inside Dossier Overview
+    const { pill: dossierScorePill, scoreObj: dScore } = makeLeadScorePill(lead);
+    const scoreBanner = create('article', '', 'surface dossier-card stack');
+    scoreBanner.style.marginBottom = '16px';
+    const sbHead = makeCardHead('trendingUp', 'AI Lead Score, Buyer-Intent Signals & Deliverability', '', dossierScorePill);
+    const sbPills = create('div', '', 'actions');
+    sbPills.append(
+      create('span', `ICP Fit: ${dScore.breakdown.icpFit}/30`, 'pill neutral'),
+      create('span', `Urgency: ${dScore.breakdown.painUrgency}/30`, 'pill neutral'),
+      create('span', `Intent Surge: ${dScore.intent.surgeScore}/100 (${dScore.intent.surgeLevel})`, 'intent-pill'),
+      create('span', `Reachability: ${dScore.breakdown.reachability}/15`, 'pill neutral')
+    );
+    if (lead.roleTitle) sbPills.append(create('span', `Role: ${lead.roleTitle}`, 'pill'));
+    if (lead.jobChangeAlert) sbPills.append(create('span', `Job Change: ${lead.jobChangeAlert}`, 'verify-pill bounced'));
+    for (const sigItem of dScore.intent.signals) {
+      sbPills.append(create('span', sigItem.label, 'intent-pill'));
+    }
+    const sbActs = create('div', '', 'actions');
+    if (lead.email) {
+      const verBadge = lead.emailStatus === 'verified_active'
+        ? create('span', 'Reply-Verified Active Email', 'verify-pill verified')
+        : lead.mxValid
+          ? create('span', `MX Verified (${lead.mxHost || 'Valid Mail Server'})`, 'verify-pill verified')
+          : lead.emailStatus === 'bounced'
+            ? create('span', 'Bounced / Invalid Email', 'verify-pill bounced')
+            : create('span', 'Email Unverified', 'pill neutral');
+      sbActs.append(verBadge);
+      sbActs.append(btnWithIcon('shieldCheck', 'Verify Email MX', async e => {
+        const b = e.currentTarget; b.disabled = true;
+        try {
+          const v = await api('/api/b2b/verify-email', { email: lead.email, website: lead.website, name: lead.name });
+          lead.mxValid = Boolean(v.mxValid);
+          lead.mxHost = v.mxHost || '';
+          lead.emailStatus = v.status || '';
+          persist();
+          renderBusinessPage();
+          report(v.mxValid ? `Verified live MX mail server (${v.mxHost}) for ${lead.email}!` : `Warning: No valid MX record found for ${lead.email}.`, !v.mxValid);
+        } catch (err) { report(err.message, true); }
+        finally { b.disabled = false; }
+      }, 'btn-soft', 13));
+    }
+    sbActs.append(btnWithIcon('phone', 'Open Cold Call Script & Battlecards', () => openColdCallCockpit(lead), 'btn-soft', 13));
+    scoreBanner.append(sbHead, sbPills, sbActs);
+
+    // Figma 3-Column Overview Grid (Company Overview | Website Insights | AI Lead Intelligence)
+    const ov3 = create('div', '', 'dossier-overview-grid');
+    contentWrap.append(scoreBanner);
+
+    const ovCard = create('article', '', 'surface dossier-card');
+    ovCard.append(makeCardHead('building', 'Company Overview'));
+
+    const metaPills = create('div', '', 'actions');
+    if (lead.industry) {
+      const p = create('span', '', 'pill neutral');
+      p.append(iconEl('building', 12), document.createTextNode(lead.industry));
+      metaPills.append(p);
+    }
+    if (lead.city) {
+      const p = create('span', '', 'pill neutral');
+      p.append(iconEl('mapPin', 12), document.createTextNode(lead.city));
+      metaPills.append(p);
+    }
+    if (lead.platform && lead.platform !== 'Custom / Website') {
+      const p = create('span', '', lead.platform === 'Shopify' ? 'pill' : 'pill info');
+      p.append(iconEl(lead.platform === 'Shopify' ? 'shoppingBag' : 'code', 12), document.createTextNode(lead.platform));
+      metaPills.append(p);
+    }
+    if (lead.searchRank) {
+      const p = create('span', '', lead.searchRank >= 21 ? 'pill warn' : lead.searchRank >= 11 ? 'pill wait' : 'pill');
+      p.append(iconEl('trendingUp', 12), document.createTextNode(`Rank #${lead.searchRank}`));
+      metaPills.append(p);
+    }
+    if (metaPills.childNodes.length) ovCard.append(metaPills);
+
+    const aboutText = lead.aboutSummary || lead.about || 'Click "Comb Site" above to crawl this business website and extract positioning, tech stack, and email details.';
+    const aboutP = create('p', aboutText, 'small about-clamped');
+    ovCard.append(aboutP);
+    if (aboutText.length > 220) {
+      const moreBtn = button('Read more ▾', () => {
+        const exp = aboutP.classList.toggle('expanded');
+        moreBtn.textContent = exp ? 'Show less ▲' : 'Read more ▾';
+      }, 'link-btn');
+      moreBtn.style.alignSelf = 'flex-start';
+      moreBtn.style.fontSize = '12.5px';
+      ovCard.append(moreBtn);
+    }
+
+    const insCard = create('article', '', 'surface dossier-card');
+    const scoreVal = getLeadPerformanceScore(lead);
+    const auditPill = create('span', '', scoreVal >= 80 ? 'pill' : scoreVal >= 55 ? 'pill wait' : 'pill warn');
+    auditPill.append(iconEl(scoreVal >= 80 ? 'shieldCheck' : 'shieldAlert', 12), document.createTextNode(lead.auditReport ? 'Audited' : 'Estimated'));
+    insCard.append(makeCardHead('shieldCheck', 'Website Health', scoreVal < 60 ? 'amber' : '', auditPill));
+
+    const ringRow = create('div', '', 'health-ring-row');
+    const ringMeta = create('div', '', 'health-ring-meta');
+    ringMeta.append(
+      create('strong', `${scoreVal}/100 Health Score`),
+      create('span', lead.auditReport
+        ? `${lead.auditReport.counts?.critical || 0} Critical · ${lead.auditReport.counts?.warning || 0} Warnings${lead.auditReport.ttfbMs ? ` · ${lead.auditReport.ttfbMs}ms` : ''}`
+        : 'Run Website Audit for deep 4-layer diagnostics.', 'small')
+    );
+    ringRow.append(buildHealthRingSvg(scoreVal), ringMeta);
+    insCard.append(ringRow);
+
+    const sig = lead.signals || {};
+    const insBadges = create('div', '', 'actions');
+    const hasSsl = lead.website ? (sig.https ?? lead.website.startsWith('https://')) : false;
+    const sslPill = create('span', '', hasSsl ? 'pill' : 'pill warn');
+    sslPill.append(iconEl(hasSsl ? 'lock' : 'shieldAlert', 12), document.createTextNode(lead.website ? (hasSsl ? 'SSL Active' : 'No HTTPS') : 'No Website'));
+    const platPill = create('span', '', 'pill neutral');
+    platPill.append(iconEl('code', 12), document.createTextNode(lead.platform || 'Not combed'));
+    const appsPill = create('span', '', 'pill info');
+    appsPill.append(iconEl('layers', 12), document.createTextNode(`${lead.techStack?.length || 0} Tech Apps`));
+    insBadges.append(sslPill, platPill, appsPill);
+    insCard.append(insBadges);
+
+    const aiCard = create('article', '', 'surface dossier-card');
+    const oppPill = create('span', '', 'pill');
+    oppPill.append(iconEl('star', 12), document.createTextNode(lead.aiBrief ? 'High Opportunity' : 'Ready for AI'));
+    aiCard.append(makeCardHead('sparkles', 'AI Lead Intelligence', 'blue', oppPill));
+    const aiBullets = create('ul', '', 'check-list');
+    const points = lead.aiBrief?.gaps?.slice(0, 3) || [
+      !lead.email ? 'No public email extracted yet — comb site to uncover contacts.' : 'Verified email contact ready for 1-to-1 outreach.',
+      lead.searchRank >= 21 ? `Low search rank (#${lead.searchRank}) — strong SEO & conversion pitch.` : 'Active local listing — tailor pitch to their website gaps.',
+      'Click "AI Analysis" tab to generate a full custom brief.'
+    ];
+    points.forEach(p => {
+      const li = create('li');
+      li.append(iconEl('sparkles', 14), document.createTextNode(p));
+      aiBullets.append(li);
+    });
+    aiCard.append(aiBullets);
+
+    ov3.append(ovCard, insCard, aiCard);
+
+    // Figma Full-Width Soft-Mint Outreach Pitch Preview Banner (Zero unresolved brackets!)
+    const pitchBanner = create('div', '', 'pitch-banner');
+    const pitchCopy = create('div', '', 'pitch-banner-copy');
+    const pitchTitle = create('h3');
+    pitchTitle.append(iconEl('sparkles', 16), document.createTextNode('Outreach Pitch Preview'));
+    const previewBody = lead.aiBrief?.pitchBody || interpolateTemplate(settings.templates[0]?.body || '', lead);
+    const previewSubj = lead.aiBrief?.pitchSubject || interpolateTemplate(settings.templates[0]?.subject || '', lead);
+    pitchCopy.append(pitchTitle, create('p', previewBody.slice(0, 280) + (previewBody.length > 280 ? '…' : '')));
+    const pitchActs = create('div', '', 'pitch-banner-actions');
+    pitchActs.append(
+      btnWithIcon('copy', 'Copy Pitch', async () => {
+        try {
+          await navigator.clipboard.writeText(`${previewSubj}\n\n${previewBody}`);
+          report('Copied outreach pitch to clipboard.');
+        } catch {}
+      }, true),
+      btnWithIcon('mail', 'Draft Email', () => compose(lead, null, null, { subject: previewSubj, body: previewBody }))
+    );
+    pitchBanner.append(pitchCopy, pitchActs);
+
+    // Auto-Saving Quick CRM Controls
+    const crmCard = create('article', '', 'surface dossier-card');
+    crmCard.append(makeCardHead('settings', 'Quick CRM Controls (Auto-Saves)'));
+    const crmGrid = create('div', '', 'grid-2');
+    const statusSelect = selectField('Lead Status', 'classification', { '': `Automatic (${status})`, ...statusNames }, lead.classification || '');
+    statusSelect.lastChild.onchange = e => { lead.classification = e.target.value; persist(); report('Updated lead status.'); };
+    const dueField = field('Follow-up Date', 'due', lead.due, { type: 'date' });
+    dueField.lastChild.onchange = e => { lead.due = e.target.value; persist(); report('Updated follow-up date.'); };
+    const emailInline = field('Primary Outreach Email', 'email', lead.email, { type: 'email', placeholder: 'Add email…' });
+    emailInline.lastChild.onchange = e => { lead.email = e.target.value.trim(); persist(); report('Updated email.'); };
+    const notesField = field('Review Notes', 'about', lead.about, { type: 'textarea', maxLength: 6000, placeholder: 'Observations or call notes…' });
+    notesField.lastChild.style.minHeight = '76px';
+    notesField.lastChild.onchange = e => { lead.about = e.target.value.trim(); persist(); report('Saved notes.'); };
+    crmGrid.append(emailInline, statusSelect, dueField, notesField);
+    crmCard.append(crmGrid);
+
+    contentWrap.append(ov3, pitchBanner, crmCard);
+  } else {
+    const tabBody = create('div', '', 'dossier-grid');
+    if (dossierTab === 'audit') {
+      const auditCard = create('article', '', 'surface dossier-card full');
+      const topRow = create('div', '', 'heading');
+      topRow.style.margin = '0';
+      const titleBox = create('div');
+      titleBox.append(
+        create('h2', 'Passive Website Audit & Client Lead Generator'),
+        create('p', 'Non-intrusive technical, SEO, performance & security hygiene audit with tailored client outreach variants.', 'small')
+      );
+      topRow.append(titleBox);
+
+      const urlForm = create('form', '', 'inline-bar');
+      const urlInput = field('Target Website URL to Audit', 'auditUrl', lead.website || '', {
+        type: 'url',
+        required: true,
+        placeholder: 'https://example.com'
+      });
+      const runBtn = create('button', '');
+      runBtn.type = 'submit';
+      runBtn.append(iconEl('sparkles', 15), document.createTextNode(lead.auditReport ? 'Re-Run Full Audit' : 'Run Website Audit'));
+      urlForm.append(urlInput, runBtn);
+      urlForm.onsubmit = async e => {
+        e.preventDefault();
+        let targetUrl = urlInput.lastChild.value.trim();
+        if (!targetUrl) return;
+        if (!/^https?:\/\//i.test(targetUrl)) targetUrl = 'https://' + targetUrl;
+        lead.website = targetUrl;
+        runBtn.disabled = true;
+        runBtn.textContent = 'Running multi-layer audit…';
+        try {
+          const res = await api('/api/audit', { website: targetUrl, lead, extraContext: lead.aiExtraContext || '', senderSettings: getPersonaSettingsPayload() });
+          lead.scanned = true;
+          applyEnrichmentToItem(lead, res);
+          persist();
+          pushNotification({
+            icon: 'sparkles',
+            tone: 'blue',
+            title: `Audited ${lead.name} (${res.auditReport?.overallScore ?? 0}/100)`,
+            sub: `${res.auditReport?.counts?.total || 0} findings across Bugs, SEO, Speed & Security`,
+            targetHash: '#business'
+          });
+          report(`Completed website audit for ${lead.name}: Health Score ${res.auditReport?.overallScore ?? 0}/100.`);
+        } catch (err) {
+          report(err.message, true);
+          runBtn.disabled = false;
+          runBtn.replaceChildren(iconEl('sparkles', 15), document.createTextNode('Run Website Audit'));
+        }
+      };
+      auditCard.append(topRow, urlForm);
+
+      const reportData = lead.auditReport;
+      if (!reportData) {
+        auditCard.append(empty('sparkles', 'No website audit run yet', 'Enter or confirm the business website URL above and click "Run Website Audit" to inspect Bugs, SEO, Performance, and Security Hygiene.'));
+      } else {
+        const scoreTone = s => (s >= 80 ? 'good' : s >= 55 ? 'warn' : 'bad');
+        const scoreGrid = create('div', '', 'audit-score-grid');
+
+        const heroScore = create('div', '', 'audit-score-card hero');
+        heroScore.append(
+          create('small', 'Overall Health Score'),
+          create('div', `${reportData.overallScore}/100`, 'audit-score-num'),
+          create('small', `${reportData.counts?.critical || 0} Critical · ${reportData.counts?.warning || 0} Warnings · ${reportData.ttfbMs || 0}ms TTFB`)
+        );
+        scoreGrid.append(heroScore);
+
+        const catDefs = [
+          ['bugs', 'Bugs & UX', reportData.scores?.bugs ?? 80],
+          ['seo', 'SEO & AI Readability', reportData.scores?.seo ?? 80],
+          ['performance', 'Performance & CWV', reportData.scores?.performance ?? 80],
+          ['security', 'Security Hygiene', reportData.scores?.security ?? 80]
+        ];
+        for (const [cKey, cLabel, cScore] of catDefs) {
+          const sc = create('div', '', 'audit-score-card');
+          const cCount = (reportData.findings || []).filter(f => f.category === cKey).length;
+          sc.append(
+            create('small', cLabel, 'small'),
+            create('div', `${cScore}/100`, `audit-score-num ${scoreTone(cScore)}`),
+            create('small', `${cCount} finding${cCount === 1 ? '' : 's'}`, 'small')
+          );
+          sc.style.cursor = 'pointer';
+          sc.onclick = () => { auditCategoryFilter = cKey; renderBusinessPage(); };
+          scoreGrid.append(sc);
+        }
+
+        // Detected Platform & Stack Fingerprinting Bar
+        const stackSec = create('div', '', 'ai-section stack');
+        const stHead = create('div', '', 'heading');
+        stHead.style.margin = '0';
+        stHead.append(
+          create('h3', '1. Platform & Tech Stack Fingerprinting'),
+          create('span', `Primary: ${reportData.stack?.platform || lead.platform || 'Custom Website'}`, 'pill')
+        );
+        const stBadges = create('div', '', 'actions');
+        const allTech = reportData.stack?.techStack?.length ? reportData.stack.techStack : (lead.techStack || []);
+        if (allTech.length) {
+          for (const t of allTech) stBadges.append(create('span', t, 'pill neutral'));
+        } else {
+          stBadges.append(create('span', 'Custom HTML/JS (no third-party CMS signature)', 'small'));
+        }
+        if (reportData.stack?.evidence?.length) {
+          stackSec.append(stHead, stBadges, create('small', `Fingerprints: ${reportData.stack.evidence.join(' · ')}`, 'small'));
+        } else {
+          stackSec.append(stHead, stBadges);
+        }
+
+        // Categorized Findings Explorer (Tier-Aware: Basic = Preview, Silver = Bugs & SEO, Gold+ = All 4 Layers)
+        const tierLevel = getUserTierLevel();
+        const findSec = create('div', '', 'ai-section stack');
+        const fHead = create('div', '', 'heading');
+        fHead.style.margin = '0';
+        const rawReportFindings = reportData.allFindings || reportData.findings || [];
+        const { primary: personaFilteredFindings } = filterAuditFindingsForPersona(rawReportFindings, settings, tierLevel);
+        const allFindings = personaFilteredFindings;
+        fHead.append(create('h3', `2. Persona-Filtered Audit Findings (${allFindings.length} for ${activePersona.label}${activeAddedTools.length ? ` + ${activeAddedTools.length} Added` : ''})`));
+        const catTabs = create('div', '', 'preset-pills');
+        [
+          ['all', `All (${allFindings.length})`, 1],
+          ['bugs', `Bugs & UX (${allFindings.filter(f => f.category === 'bugs').length})`, 2],
+          ['seo', `SEO & AI (${allFindings.filter(f => f.category === 'seo').length})`, 2],
+          ['performance', `Performance (${allFindings.filter(f => f.category === 'performance').length})${tierLevel < 3 ? ' [Pro+]' : ''}`, 3],
+          ['security', `Security Hygiene (${allFindings.filter(f => f.category === 'security').length})${tierLevel < 3 ? ' [Pro+]' : ''}`, 3]
+        ].forEach(([k, lbl, reqLvl]) => {
+          const b = create('button', lbl, 'preset-pill' + (auditCategoryFilter === k ? ' active' : ''));
+          b.type = 'button';
+          b.onclick = () => {
+            if (!requireTier(reqLvl, `Website Audit — ${lbl.replace(/\s*\[.*$/, '')}`, 'Unlock the full 4-layer technical, SEO, performance & security hygiene audit on Gold (Pro) and above.')) return;
+            auditCategoryFilter = k;
+            renderBusinessPage();
+          };
+          catTabs.append(b);
+        });
+        fHead.append(catTabs);
+        findSec.append(fHead);
+
+        if (tierLevel === 1) {
+          const gateBanner = create('div', '', 'pitch-banner');
+          const gateCopy = create('div', '', 'pitch-banner-copy');
+          const gateH3 = create('h3');
+          gateH3.append(iconEl('lock', 16), document.createTextNode('Basic Plan Audit Preview (1 Finding Shown)'));
+          gateCopy.append(
+            gateH3,
+            create('p', 'Upgrade to Silver (Starter) to unlock all Bugs & SEO findings, or Gold (Pro) for the full 4-Layer Performance & Security Hygiene audit.')
+          );
+          gateBanner.append(
+            gateCopy,
+            btnWithIcon('crown', 'Unlock Full Audit', () => requireTier(2, 'Multi-Layer Website Audit Findings'))
+          );
+          findSec.append(gateBanner);
+        } else if (tierLevel === 2) {
+          const gateBanner = create('div', '', 'pitch-banner');
+          const gateCopy = create('div', '', 'pitch-banner-copy');
+          const gateH3 = create('h3');
+          gateH3.append(iconEl('crown', 16), document.createTextNode('Bugs & SEO Active — Upgrade to Pro for Speed & Security Hygiene'));
+          gateCopy.append(
+            gateH3,
+            create('p', 'Gold (Pro) unlocks Core Web Vitals performance checks, passive security header & library audits, and multi-channel DM/Loom outreach scripts.')
+          );
+          gateBanner.append(
+            gateCopy,
+            btnWithIcon('crown', 'Unlock 4-Layer Pro Audit', () => requireTier(3, 'Performance & Security Hygiene Audit Layers'))
+          );
+          findSec.append(gateBanner);
+        }
+
+        const visibleFindings = (auditCategoryFilter === 'all'
+          ? allFindings
+          : allFindings.filter(f => f.category === auditCategoryFilter)
+        ).filter(f => {
+          if (tierLevel === 1) return true;
+          if (tierLevel === 2) return f.category === 'bugs' || f.category === 'seo';
+          return true;
+        }).slice(0, tierLevel === 1 ? 1 : 50);
+
+        const fList = create('div', '', 'finding-list');
+        if (!visibleFindings.length) {
+          fList.append(create('p', 'No lapses detected in this category!', 'small'));
+        } else {
+          for (const f of visibleFindings) {
+            const fc = create('div', '', `finding-card sev-${f.severity}`);
+            const fh = create('div', '', 'finding-head');
+            const ft = create('div', '', 'finding-title');
+            const sevClass = f.severity === 'Critical' ? 'pill warn' : f.severity === 'Warning' ? 'pill wait' : 'pill info';
+            const sevIco = f.severity === 'Critical' ? 'alertCircle' : f.severity === 'Warning' ? 'alertTriangle' : 'info';
+            const catIco = f.category === 'bugs' ? 'bug' : f.category === 'seo' ? 'search' : f.category === 'performance' ? 'zap' : 'shieldAlert';
+            const sevPill = create('span', '', sevClass);
+            sevPill.append(iconEl(sevIco, 12), document.createTextNode(f.severity));
+            const catPill = create('span', '', 'pill neutral');
+            catPill.append(iconEl(catIco, 12), document.createTextNode(f.category.toUpperCase()));
+            ft.append(sevPill, catPill, document.createTextNode(f.title));
+            const addIssueBtn = button('+ Add to AI Pitch', () => {
+              const cur = (lead.userSpottedIssues || '').trim();
+              const line = `${f.title} (${f.businessImpact})`;
+              if (!cur.includes(f.title)) {
+                lead.userSpottedIssues = cur ? `${cur}\n${line}` : line;
+                persist();
+              }
+              report(`Added "${f.title}" to your AI pitch issues.`);
+            }, 'btn-soft');
+            addIssueBtn.style.padding = '5px 10px';
+            addIssueBtn.style.fontSize = '12px';
+            fh.append(ft, addIssueBtn);
+
+            const fm = create('div', '', 'finding-meta');
+            const dRow = create('div'); dRow.append(create('strong', 'Technical Detail: '), document.createTextNode(f.detail));
+            const iRow = create('div'); iRow.append(create('strong', 'Business Impact: '), document.createTextNode(f.businessImpact));
+            const rRow = create('div'); rRow.append(create('strong', 'Fix Recommendation: '), document.createTextNode(f.recommendation));
+            fm.append(dRow, iRow, rRow);
+            fc.append(fh, fm);
+            fList.append(fc);
+          }
+        }
+        findSec.append(fList);
+
+        // Client Outreach Generator (Executive Summary + 4 Variants — Persona-Aware)
+        const outreachPkg = generateClientOutreach(reportData, lead, settings, lead.aiExtraContext || '', tierLevel);
+        const outSec = create('div', '', 'ai-section stack');
+        const outHead = create('div', '', 'heading');
+        outHead.style.margin = '0';
+        outHead.append(create('h3', '3. Personalized Client Outreach Generator'));
+
+        const variantTabs = create('div', '', 'preset-pills');
+        [
+          ['coldEmail', 'Short Cold Email (<120w)', 1],
+          ['detailedEmail', 'Detailed Audit Email', 2],
+          ['dmMessage', `LinkedIn / WhatsApp DM${tierLevel < 3 ? ' [Pro+]' : ''}`, 3],
+          ['loomTalkingPoints', `Loom / Call Script${tierLevel < 3 ? ' [Pro+]' : ''}`, 3]
+        ].forEach(([vKey, vLbl, reqLvl]) => {
+          const vb = create('button', vLbl, 'preset-pill' + (auditOutreachTab === vKey ? ' active' : ''));
+          vb.type = 'button';
+          vb.onclick = () => {
+            if (!requireTier(reqLvl, `Outreach Variant — ${vLbl.replace(/\s*\[.*$/, '')}`, 'Unlock LinkedIn/WhatsApp DM scripts and Loom audit call talking points on Gold (Pro) and above.')) return;
+            auditOutreachTab = vKey;
+            renderBusinessPage();
+          };
+          variantTabs.append(vb);
+        });
+        outHead.append(variantTabs);
+
+        const execBox = create('div', '', 'sig-preview');
+        execBox.append(create('small', 'Executive Summary'), document.createTextNode(outreachPkg.executiveSummary));
+
+        const activeVariant = outreachPkg.variants?.[auditOutreachTab] || outreachPkg.variants?.coldEmail;
+        const isEmailVariant = typeof activeVariant === 'object' && activeVariant !== null;
+
+        let subjField = null;
+        if (isEmailVariant) {
+          subjField = field('Subject Line (Editable)', 'auditOutSubj', activeVariant.subject, { maxLength: 160 });
+        }
+        const bodyField = field(
+          isEmailVariant ? 'Outreach Email Body (Editable)' : 'Message / Script (Editable)',
+          'auditOutBody',
+          isEmailVariant ? activeVariant.body : String(activeVariant || ''),
+          { type: 'textarea', maxLength: 16000 }
+        );
+        bodyField.lastChild.style.minHeight = '200px';
+
+        const outActs = create('div', '', 'dossier-action-grid');
+        if (isEmailVariant) {
+          outActs.append(
+            btnWithIcon('mail', 'Open in Gmail Composer & Send', () => {
+              compose(lead, null, null, {
+                subject: subjField.lastChild.value.trim(),
+                body: bodyField.lastChild.value
+              });
+            })
+          );
+        }
+        outActs.append(
+          btnWithIcon('copy', 'Copy Message', async () => {
+            const textToCopy = isEmailVariant
+              ? `${subjField.lastChild.value.trim()}\n\n${bodyField.lastChild.value}`
+              : bodyField.lastChild.value;
+            try {
+              await navigator.clipboard.writeText(textToCopy);
+              report('Copied outreach message to clipboard.');
+            } catch {}
+          }, 'btn-soft')
+        );
+
+        outSec.append(outHead, execBox);
+        if (subjField) outSec.append(subjField);
+        outSec.append(bodyField, outActs);
+
+        auditCard.append(scoreGrid, stackSec, findSec, outSec);
+      }
+      tabBody.append(auditCard);
+    } else if (dossierTab === 'solution') {
+      if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
+        lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+      }
+      const pack = lead.solutionPack;
+      const allTasks = (pack.phases || []).flatMap(p => p.tasks || []);
+      const doneTasks = allTasks.filter(t => t.done).length;
+
+      const solCard = create('article', '', 'surface dossier-card full');
+      const solHead = create('div', '', 'heading');
+      solHead.style.margin = '0';
+      const solTitleWrap = create('div');
+      solTitleWrap.append(
+        create('h2', `Client Solution Pack & 4-Phase Roadmap for ${lead.name}`),
+        create('p', 'Ready-to-send phased implementation plan and problem-to-solution breakdown for when this client replies.', 'small')
+      );
+      const solTopActs = create('div', '', 'actions sol-top-actions');
+      const progPill = create('span', `${doneTasks}/${allTasks.length} tasks done`, 'pill');
+      const regenPackBtn = btnWithIcon('refresh', `Rebuild for ${activePersona.label}`, () => {
+        lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+        persist();
+        report(`Rebuilt 4-phase ${activePersona.label} Solution Pack for ${lead.name}.`);
+      }, 'btn-soft');
+      const solTierLevel = getUserTierLevel();
+      const downloadPackBtn = btnWithIcon('fileText', `Download Solution Pack (.html)${solTierLevel < 4 ? ' [Agency+]' : ''}`, () => {
+        if (!requireTier(4, 'Downloadable HTML Client Solution Pack', 'Export a standalone, client-ready HTML turnaround proposal on Premium (Agency) and Diamond plans.')) return;
+        const htmlDoc = buildSolutionPackHtml(pack, lead, settings);
+        const url = URL.createObjectURL(new Blob([htmlDoc], { type: 'text/html;charset=utf-8' }));
+        const a = create('a');
+        const slug = (lead.name || 'client').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        a.href = url;
+        a.download = `${slug}-solution-pack.html`;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        report(`Downloaded ${slug}-solution-pack.html.`);
+      }, true);
+      solTopActs.append(progPill, regenPackBtn, downloadPackBtn);
+      solHead.append(solTitleWrap, solTopActs);
+
+      // 1. 4-Phase Implementation Roadmap Grid (Tier-Aware)
+      const phasesSec = create('div', '', 'ai-section stack');
+      phasesSec.append(create('h3', '1. Phased Implementation Plan (Interactive Delivery Checklist)'));
+      if (solTierLevel === 1) {
+        const lockBanner = create('div', '', 'pitch-banner');
+        const lockCopy = create('div', '', 'pitch-banner-copy');
+        const lockH3 = create('h3');
+        lockH3.append(iconEl('lock', 16), document.createTextNode('Client Solution Pack Unlocks on Silver (Starter) & Gold (Pro)'));
+        lockCopy.append(
+          lockH3,
+          create('p', 'Upgrade to Silver ($29/mo) for Phase 1 Quick Wins, Gold ($79/mo) for the full 4-Phase Roadmap & ROI Matrix, or Agency ($199/mo) for downloadable HTML client proposals.')
+        );
+        lockBanner.append(lockCopy, btnWithIcon('crown', 'Unlock Solution Pack', () => requireTier(2, 'Client Solution Pack & 4-Phase Roadmap')));
+        phasesSec.append(lockBanner);
+      } else {
+        const phasesGrid = create('div', '', 'phases-grid');
+        const visiblePhases = solTierLevel === 2 ? (pack.phases || []).slice(0, 1) : (pack.phases || []);
+        for (const phase of visiblePhases) {
+          const pCard = create('div', '', 'phase-card');
+          const pTop = create('div', '', 'heading');
+          pTop.style.margin = '0';
+          const pDone = (phase.tasks || []).filter(t => t.done).length;
+          pTop.append(create('span', phase.badge, 'pill'), create('small', `${pDone}/${(phase.tasks || []).length} done`, 'small'));
+          const pTitle = create('h3', phase.title);
+          const pGoal = create('p', phase.goal, 'small');
+          pGoal.style.margin = '0';
+
+          const tList = create('div', '', 'phase-task-list');
+          for (const task of phase.tasks || []) {
+            const lbl = create('label', '', 'phase-task' + (task.done ? ' done' : ''));
+            const cb = create('input');
+            cb.type = 'checkbox';
+            cb.checked = Boolean(task.done);
+            cb.onchange = () => {
+              task.done = cb.checked;
+              persist();
+            };
+            lbl.append(cb, create('span', task.text));
+            tList.append(lbl);
+          }
+
+          const deliv = create('div', '', 'phase-deliv');
+          deliv.append(create('strong', 'Deliverables: '), document.createTextNode(phase.deliverables));
+          pCard.append(pTop, pTitle, pGoal, tList, deliv);
+          phasesGrid.append(pCard);
+        }
+        phasesSec.append(phasesGrid);
+        if (solTierLevel === 2) {
+          const proBanner = create('div', '', 'pitch-banner');
+          const proCopy = create('div', '', 'pitch-banner-copy');
+          const proH3 = create('h3');
+          proH3.append(iconEl('crown', 16), document.createTextNode('Phases 2–4 & Full Problem-to-ROI Matrix Require Gold (Pro)'));
+          proCopy.append(proH3, create('p', 'Upgrade to Gold (Pro) to unlock Phases 2–4 (Conversion Overhaul, Local SEO Authority & Growth Automation) plus the full Problem → Solution → ROI Matrix.'));
+          proBanner.append(proCopy, btnWithIcon('crown', 'Unlock All 4 Phases', () => requireTier(3, 'Full 4-Phase Implementation Roadmap')));
+          phasesSec.append(proBanner);
+        }
+      }
+
+      // 2. Problem -> Solution -> Expected Client ROI Matrix (Desktop Table + Mobile Cards)
+      const matrixSec = create('div', '', 'ai-section stack');
+      matrixSec.append(create('h3', `2. Discovered Problems → Solutions → Expected ROI (${pack.matrix?.length || 0} items)`));
+      const mWrap = create('div', '', 'data-table-wrap sol-matrix-table');
+      const mTable = create('table', '', 'data-table');
+      const mHead = create('thead');
+      mHead.innerHTML = '<tr><th>Problem Discovered</th><th>Proposed Solution</th><th>Expected Client Outcome</th><th>Phase</th></tr>';
+      const mBody = create('tbody');
+      const mCards = create('div', '', 'sol-matrix-cards');
+      for (const row of pack.matrix || []) {
+        const tr = create('tr');
+        const tdProb = create('td'); tdProb.append(create('strong', row.problem));
+        const tdSol = create('td', row.solution);
+        const tdOut = create('td', row.expectedOutcome);
+        const tdPh = create('td'); tdPh.append(create('span', row.phase, 'pill neutral'));
+        tr.append(tdProb, tdSol, tdOut, tdPh);
+        mBody.append(tr);
+
+        const mc = create('div', '', 'sol-matrix-card');
+        const mcTop = create('div', '', 'actions');
+        mcTop.append(create('span', row.phase, 'pill neutral'));
+        mc.append(
+          mcTop,
+          create('strong', row.problem),
+          create('p', row.solution),
+          create('div', `Expected ROI: ${row.expectedOutcome}`, 'sol-matrix-roi')
+        );
+        mCards.append(mc);
+      }
+      mTable.append(mHead, mBody);
+      mWrap.append(mTable);
+      matrixSec.append(mWrap, mCards);
+
+      // 3. Ready-to-Send "When Client Replies" Follow-Up Proposal
+      const propSec = create('div', '', 'ai-section stack');
+      const propHead = create('div', '', 'heading');
+      propHead.style.margin = '0';
+      const propBadge = create('span', '', 'pill');
+      propBadge.append(iconEl('check', 12), document.createTextNode('Editable · Ready for Client Reply'));
+      propHead.append(create('h3', '3. Client Reply Follow-Up Proposal Message'), propBadge);
+
+      const propSubj = field('Follow-Up Proposal Subject (Editable)', 'solSubj', pack.replyProposalSubject, { maxLength: 160 });
+      const propBody = field('Phased Solution Proposal Body (Editable — send when client asks for details)', 'solBody', pack.replyProposalBody, { type: 'textarea', maxLength: 16000 });
+      propBody.lastChild.style.minHeight = '260px';
+      propBody.lastChild.style.lineHeight = '1.6';
+
+      const savePropEdits = () => {
+        pack.replyProposalSubject = propSubj.lastChild.value.trim();
+        pack.replyProposalBody = propBody.lastChild.value;
+        if (currentUser?.id) {
+          localStorage.setItem(userLeadsKey(currentUser.id), JSON.stringify(leads));
+          syncWorkspaceToServer();
+        }
+      };
+      propSubj.lastChild.onchange = savePropEdits;
+      propBody.lastChild.onchange = savePropEdits;
+
+      const propActs = create('div', '', 'dossier-action-grid');
+      propActs.append(
+        btnWithIcon('mail', 'Send Proposal in Gmail Composer', () => {
+          savePropEdits();
+          compose(lead, null, null, {
+            subject: pack.replyProposalSubject,
+            body: pack.replyProposalBody
+          });
+        }),
+        btnWithIcon('copy', 'Copy Proposal Message', async () => {
+          savePropEdits();
+          try {
+            await navigator.clipboard.writeText(`${pack.replyProposalSubject}\n\n${pack.replyProposalBody}`);
+            report('Copied 4-phase Solution Pack proposal to clipboard.');
+          } catch {}
+        }, 'btn-soft')
+      );
+      propSec.append(propHead, propSubj, propBody, propActs);
+
+      solCard.append(solHead, phasesSec, matrixSec, propSec);
+      tabBody.append(solCard);
+    } else if (dossierTab === 'tech') {
+      const platCard = create('article', '', 'surface dossier-card');
+      platCard.append(create('h2', 'Platform & Tech Stack'));
+      platCard.append(
+        kvItem('Detected Platform', lead.platform || 'Not scanned yet'),
+        kvItem('Installed Apps & Pixels', lead.techStack?.length ? lead.techStack.join(' • ') : 'None detected yet')
+      );
+      if (lead.shopifyMeta) {
+        platCard.append(kvItem('Shopify Store Details', [
+          lead.shopifyMeta.myshopifyDomain,
+          lead.shopifyMeta.themeName && `Theme: ${lead.shopifyMeta.themeName}`,
+          lead.shopifyMeta.currency && `Currency: ${lead.shopifyMeta.currency}`
+        ].filter(Boolean).join(' · ')));
+      }
+
+      const prodCard = create('article', '', 'surface dossier-card');
+      prodCard.append(create('h2', 'Shopify Product Catalog Sample'));
+      if (lead.shopifyProducts?.length) {
+        const list = create('ul');
+        for (const p of lead.shopifyProducts) {
+          list.append(create('li', `${p.title}${p.type ? ` (${p.type})` : ''}${p.price ? ` — $${p.price}` : ''}`));
+        }
+        prodCard.append(list);
+      } else {
+        prodCard.append(create('p', 'No Shopify /products.json catalog found (or website not combed yet).', 'small'));
+      }
+      tabBody.append(platCard, prodCard);
+    } else if (dossierTab === 'socials') {
+      const webCard = create('article', '', 'surface dossier-card');
+      webCard.append(create('h2', 'Website & Social Media Combing'));
+      const webUrlForm = create('form', '', 'inline-bar');
+      const webInput = field('Business Website URL', 'websiteUrl', lead.website, { type: 'url', placeholder: 'https://example.com' });
+      const combBtn = create('button', lead.website ? 'Comb Website' : 'Save & Comb');
+      webUrlForm.append(webInput, combBtn);
+      webUrlForm.onsubmit = async event => {
+        event.preventDefault();
+        let urlVal = webInput.lastChild.value.trim();
+        if (urlVal && !/^https?:\/\//i.test(urlVal)) urlVal = 'https://' + urlVal;
+        lead.website = urlVal;
+        persist();
+        if (urlVal) await enrichItemEmail(lead, combBtn);
+      };
+      const socialDefs = [
+        ['instagram', 'Instagram', lead.instagram],
+        ['facebook', 'Facebook', lead.facebook],
+        ['linkedin', 'LinkedIn', lead.linkedin],
+        ['tiktok', 'TikTok', lead.tiktok],
+        ['twitter', 'X / Twitter', lead.twitter],
+        ['youtube', 'YouTube', lead.youtube]
+      ];
+      const socialsGrid = create('div', '', 'social-brand-grid');
+      for (const [icoKey, label, href] of socialDefs) {
+        if (href && /^https?:\/\//i.test(href)) {
+          const a = create('a', '', 'social-brand-card linked');
+          a.href = href;
+          a.target = '_blank';
+          a.rel = 'noreferrer';
+          const left = create('span', '', 'social-brand-left');
+          left.append(iconEl(icoKey, 16), document.createTextNode(label));
+          a.append(left, iconEl('externalLink', 13));
+          socialsGrid.append(a);
+        } else {
+          const div = create('div', '', 'social-brand-card missing');
+          const left = create('span', '', 'social-brand-left');
+          left.append(iconEl(icoKey, 16), document.createTextNode(label));
+          div.append(left, create('span', 'Missing', 'pill wait'));
+          socialsGrid.append(div);
+        }
+      }
+      webCard.append(webUrlForm, create('small', 'SOCIAL MEDIA PROFILES (LINKED VS. MISSING)', 'small'), socialsGrid);
+
+      const sigCard = create('article', '', 'surface dossier-card');
+      sigCard.append(create('h2', 'Digital Presence Signals & Missing Gaps'));
+      const sig = lead.signals || {};
+      const signalList = create('div', '', 'signal-list');
+      const addSig = (label, ok) => {
+        if (ok === undefined) return;
+        const p = create('span', '', ok ? 'pill' : 'pill warn');
+        p.append(iconEl(ok ? 'check' : 'x', 13), document.createTextNode(ok ? label : `Missing: ${label}`));
+        signalList.append(p);
+      };
+      if (lead.website) {
+        addSig('HTTPS Security', sig.https ?? lead.website.startsWith('https://'));
+        addSig('SEO Meta Description', sig.hasMetaDescription);
+        addSig('Booking / Lead Form', sig.hasBookingOrForm);
+        addSig('Live Chat / WhatsApp', sig.hasChatWidget);
+        addSig('Analytics / Ad Pixel', sig.hasAnalytics);
+        addSig('Product Reviews App', sig.hasReviewsApp);
+      } else {
+        addSig('Official Website', false);
+      }
+      if (!lead.email) addSig('Public Email', false);
+      sigCard.append(signalList);
+      tabBody.append(webCard, sigCard);
+    } else if (dossierTab === 'insights') {
+      const metaCard = create('article', '', 'surface dossier-card');
+      metaCard.append(create('h2', 'Scraped Listing Metadata'));
+      const kv = create('div', '', 'kv-grid');
+      kv.append(
+        kvItem('Star Rating & Reviews', [lead.rating && `${lead.rating} / 5`, lead.ratingInfo].filter(Boolean).join(' · ') || 'None'),
+        kvItem('Bing Search Rank', lead.searchRank ? `Rank #${lead.searchRank} (Page ${lead.searchPage || 1})` : 'Direct / Manual'),
+        kvItem('Operating Hours', lead.openHours || 'Not listed'),
+        kvItem('Coordinates', (lead.latitude && lead.longitude) ? `${lead.latitude}, ${lead.longitude}` : 'Not listed'),
+        kvItem('All Discovered Emails', [...new Set([lead.email, ...(lead.emails || [])].filter(Boolean))].join(', ') || 'None'),
+        kvItem('Listing Source', website(lead.source, 'Open Listing') || 'Manual')
+      );
+      metaCard.append(kv);
+
+      const histCard = create('article', '', 'surface dossier-card');
+      histCard.append(create('h2', 'Outreach Conversations'));
+      if (lead.threads?.length) {
+        for (const conv of lead.threads) {
+          const item = create('div', '', 'biz-mini');
+          const info = create('div');
+          info.append(create('h4', conv.subject), create('p', `To: ${conv.to || lead.email} · ${new Date(conv.time).toLocaleDateString()}`));
+          item.append(info, button('Open in Inbox', () => { selectedInboxKey = threadKey(conv); location.hash = '#inbox'; }, 'btn-soft'));
+          histCard.append(item);
+        }
+      } else {
+        histCard.append(create('p', 'No outreach emails sent to this business yet.', 'small'));
+      }
+      tabBody.append(metaCard, histCard);
+    } else if (dossierTab === 'ai') {
+      const aiCard = create('article', '', 'surface dossier-card full ai-panel');
+      const aiHeader = create('div', '', 'heading ai-header-stack');
+      aiHeader.style.margin = '0';
+
+      const issuesBox = create('div', '', 'issues-prompt-box');
+      const issuesField = field(
+        'Issues You Spotted on Their Site / Listing (Optional — included in AI email)',
+        'userSpottedIssues',
+        lead.userSpottedIssues || '',
+        {
+          type: 'textarea',
+          maxLength: 2000,
+          placeholder: 'e.g. Slow mobile checkout, broken contact form, outdated homepage banner, no Google review replies… (one per line)'
+        }
+      );
+      issuesField.lastChild.onchange = e => {
+        lead.userSpottedIssues = e.target.value.trim();
+        persist();
+      };
+      const extraField = field(
+        'Additional Information / Instructions for AI (Optional — add extra offer, proof, or tone)',
+        'aiExtraContext',
+        lead.aiExtraContext || '',
+        {
+          type: 'textarea',
+          maxLength: 1500,
+          placeholder: 'e.g. Mention our free 2-minute video audit, add that we helped 3 other stores in Lagos grow leads by 40%, or offer a free homepage mockup…'
+        }
+      );
+      extraField.lastChild.style.minHeight = '66px';
+      extraField.lastChild.onchange = e => {
+        lead.aiExtraContext = e.target.value.trim();
+        persist();
+      };
+
+      const quickPrompts = create('div', '', 'preset-pills');
+      [
+        'We recorded a free 2-minute video audit for your site',
+        'We recently helped a similar business in your area double their online inquiries',
+        'Happy to build a free homepage / checkout mockup for you first'
+      ].forEach(snippet => {
+        const chip = create('button', '+ ' + snippet.slice(0, 38) + '…', 'preset-pill');
+        chip.type = 'button';
+        chip.onclick = () => {
+          const cur = extraField.lastChild.value.trim();
+          extraField.lastChild.value = cur ? `${cur}\n${snippet}` : snippet;
+          lead.aiExtraContext = extraField.lastChild.value.trim();
+          persist();
+        };
+        quickPrompts.append(chip);
+      });
+
+      const runAiAnalysis = async btn => {
+        const userIssues = issuesField.lastChild.value.trim();
+        const extraContext = extraField.lastChild.value.trim();
+        if (extraContext && !requireTier(3, 'Custom AI Instructions & Prompt Refinement', 'Add custom offers, case studies, and tone instructions to your AI outreach pitches on Gold (Pro) and above.')) {
+          return;
+        }
+        lead.userSpottedIssues = userIssues;
+        lead.aiExtraContext = extraContext;
+        btn.disabled = true;
+        btn.textContent = 'Generating with AI…';
+        try {
+          if (lead.website && (!lead.aboutSummary || !lead.auditReport || !Array.isArray(lead.crawledPages))) {
+            try {
+              const enriched = await api('/api/enrich', { website: lead.website });
+              lead.scanned = true;
+              applyEnrichmentToItem(lead, enriched);
+            } catch {}
+          }
+          const aiRes = await api('/api/analyze', { lead, userIssues, extraContext, senderSettings: getPersonaSettingsPayload() });
+          if (aiRes.enrichedData) applyEnrichmentToItem(lead, aiRes.enrichedData);
+          if (aiRes.auditReport && !lead.auditReport) lead.auditReport = aiRes.auditReport;
+          lead.aiBrief = aiRes;
+          persist();
+          report(`Generated detailed AI lead brief & email for ${lead.name}.`);
+        } catch (error) {
+          report(error.message, true);
+          btn.disabled = false;
+          btn.replaceChildren(iconEl('sparkles', 15), document.createTextNode('Regenerate AI Email'));
+        }
+      };
+
+      const issuesHint = create('small', 'Tip: Add any issues you spotted and any extra offer/instructions above — the AI will weave both into your outreach email.', 'small');
+      issuesBox.append(issuesField, extraField, quickPrompts, issuesHint);
+
+      const genBtn = btnWithIcon('sparkles', lead.aiBrief ? 'Regenerate AI Analysis & Email' : 'Generate AI Lead Brief & Email', event => runAiAnalysis(event.currentTarget));
+      const aiTitleWrap = create('div', '', 'actions');
+      aiTitleWrap.append(create('h2', 'AI Lead Intelligence & Professional Pitch'));
+      if (lead.aiBrief?.aiSource) {
+        const isGemini = lead.aiBrief.aiSource === 'gemini-2.5-flash';
+        const srcPill = create('span', '', isGemini ? 'pill' : 'pill neutral');
+        srcPill.append(iconEl('sparkles', 12), document.createTextNode(isGemini ? 'Gemini 2.5 Flash AI' : 'Smart Engine'));
+        aiTitleWrap.append(srcPill);
+      }
+      if (lead.aiBrief) {
+        const briefMods = Array.isArray(lead.aiBrief.activeModuleKeys) ? [...lead.aiBrief.activeModuleKeys].sort().join(',') : '';
+        const curMods = [...activeModuleKeys].sort().join(',');
+        if (lead.aiBrief.personaId !== activePersona.id || (briefMods && briefMods !== curMods)) {
+          aiTitleWrap.append(create('span', 'Persona / Added Tools updated — click Regenerate', 'pill wait'));
+        }
+      }
+      aiHeader.append(aiTitleWrap, genBtn);
+      aiCard.append(aiHeader, issuesBox, renderResearchEvidenceSection(lead));
+
+      if (lead.aiBrief) {
+        const ovSec = create('div', '', 'ai-section');
+        ovSec.append(create('h3', 'Business Positioning & Overview'), create('p', lead.aiBrief.overview));
+        const gapsSec = create('div', '', 'ai-section');
+        gapsSec.append(create('h3', 'Issues Found & Growth Opportunities'));
+        const ul = create('ul');
+        for (const g of lead.aiBrief.gaps || []) ul.append(create('li', g));
+        gapsSec.append(ul);
+        const angSec = create('div', '', 'ai-section');
+        angSec.append(create('h3', 'Recommended Strategy'), create('p', lead.aiBrief.angle));
+
+        const pitchSec = create('div', '', 'ai-section stack');
+        const pitchHead = create('div', '', 'heading');
+        pitchHead.style.margin = '0';
+        const autoPill = create('span', '', 'pill');
+        autoPill.append(iconEl('check', 12), document.createTextNode('Editable · Auto-saves'));
+        pitchHead.append(create('h3', 'Editable AI Outreach Email'), autoPill);
+
+        const editSubj = field('Email Subject (Editable)', 'aiPitchSubj', lead.aiBrief.pitchSubject, { maxLength: 160 });
+        const editBody = field('Email Message Body (Editable — tweak any line before sending)', 'aiPitchBody', lead.aiBrief.pitchBody, { type: 'textarea', maxLength: 16000 });
+        editBody.lastChild.style.minHeight = '240px';
+        editBody.lastChild.style.lineHeight = '1.6';
+
+        const savePitchEdits = () => {
+          lead.aiBrief.pitchSubject = editSubj.lastChild.value.trim();
+          lead.aiBrief.pitchBody = editBody.lastChild.value;
+          if (currentUser?.id) {
+            localStorage.setItem(userLeadsKey(currentUser.id), JSON.stringify(leads));
+            syncWorkspaceToServer();
+          }
+          autoPill.replaceChildren(iconEl('check', 12), document.createTextNode('Saved edits'));
+        };
+        editSubj.lastChild.onchange = savePitchEdits;
+        editBody.lastChild.onchange = savePitchEdits;
+
+        // Inline AI Refinement Bar right below the editable email
+        const refineBar = create('div', '', 'inline-bar');
+        const refineInput = field(
+          'Want AI to add something else to this email?',
+          'quickRefine',
+          '',
+          { placeholder: 'Type extra info to add (e.g. Mention our 10% discount this week or add a PS about mobile speed)…' }
+        );
+        const refineBtn = btnWithIcon('sparkles', 'Add & Regenerate Email', async e => {
+          const extra = refineInput.lastChild.value.trim();
+          if (extra) {
+            const existing = extraField.lastChild.value.trim();
+            extraField.lastChild.value = existing ? `${existing}\n${extra}` : extra;
+          }
+          await runAiAnalysis(e.currentTarget);
+        }, 'btn-soft');
+        refineBar.append(refineInput, refineBtn);
+
+        const pitchActions = create('div', '', 'dossier-action-grid');
+        pitchActions.append(
+          btnWithIcon('mail', 'Send Email + Attach Docs, Pictures & Links', e => {
+            savePitchEdits();
+            launchComposeWithFullAiBundle(lead, e.currentTarget, {
+              subject: lead.aiBrief.pitchSubject,
+              body: lead.aiBrief.pitchBody
+            });
+          }),
+          btnWithIcon('send', 'Send Plain Email Only', () => {
+            savePitchEdits();
+            compose(lead, null, null, { subject: lead.aiBrief.pitchSubject, body: lead.aiBrief.pitchBody });
+          }, 'btn-soft'),
+          btnWithIcon('copy', 'Copy Edited Email', async () => {
+            savePitchEdits();
+            try {
+              await navigator.clipboard.writeText(`${lead.aiBrief.pitchSubject}\n\n${lead.aiBrief.pitchBody}`);
+              report('Copied edited AI email to clipboard.');
+            } catch {}
+          }, 'btn-soft'),
+          btnWithIcon('folder', 'Build 4-Phase Solution Pack', () => {
+            lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+            dossierTab = 'solution';
+            persist();
+          }, 'btn-soft'),
+          btnWithIcon('refresh', 'Regenerate', e => runAiAnalysis(e.currentTarget), true)
+        );
+
+        pitchSec.append(pitchHead, editSubj, editBody, refineBar, pitchActions);
+        aiCard.append(ovSec, gapsSec, angSec, pitchSec);
+        if (lead.aiBrief.followUpMessage) {
+          const fuSec = create('div', '', 'ai-section stack');
+          const fuHead = create('div', '', 'heading');
+          fuHead.style.margin = '0';
+          fuHead.append(
+            create('h3', '3-Day Follow-Up Nudge'),
+            btnWithIcon('copy', 'Copy Follow-Up', async () => {
+              try {
+                await navigator.clipboard.writeText(lead.aiBrief.followUpMessage);
+                report('Copied 3-day follow-up message to clipboard.');
+              } catch {}
+            }, 'btn-soft', 13)
+          );
+          fuSec.append(fuHead, create('div', lead.aiBrief.followUpMessage, 'pitch-preview'));
+          aiCard.append(fuSec);
+        }
+      } else {
+        aiCard.append(empty('sparkles', 'Ready to analyze ' + lead.name, 'Optionally list any issues you spotted or extra instructions above, then click "Generate AI Lead Brief & Email".'));
+      }
+      tabBody.append(aiCard);
+    }
+    contentWrap.append(tabBody);
+  }
+
+  // Mobile Docked Bottom Dual CTA Bar (Screen 2)
+  const mobDossierCta = create('div', '', 'mob-dossier-cta');
+  mobDossierCta.append(
+    button('4-Phase Pack', () => {
+      if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
+        lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+      }
+      dossierTab = 'solution';
+      renderBusinessPage();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }, 'btn-soft'),
+    btnWithIcon('sparkles', 'Generate AI Pitch', () => {
+      dossierTab = 'ai';
+      renderBusinessPage();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }, '', 14)
+  );
+
+  const nodes = [mobDossierBar, navBar, headerGrid, personaBar];
+  const originBanner = renderChannelOriginBanner(lead);
+  if (originBanner) nodes.push(originBanner);
+  if (quickContactStrip.childNodes.length) nodes.push(quickContactStrip);
+  nodes.push(tabsShell, contentWrap, mobDossierCta);
+  container.replaceChildren(...nodes);
+}
+
+/* ---------------- EMAIL BROADCAST (Figma Email Broadcast) ---------------- */
+
+function renderChannelOriginBanner(lead) {
+  const cm = lead.channelMeta;
+  const rm = lead.redditMeta;
+  const rentedCheck = classifyRentedOrIntermediaryUrl(lead.website);
+  if (!cm && !rm && !rentedCheck.isIntermediary) return null;
+
+  let tone = '';
+  let headline = '';
+  let detail = '';
+  const rightActs = create('div', '', 'actions');
+
+  if (rm) {
+    tone = 'blue';
+    headline = `Reddit Buyer Signal · r/${rm.subreddit} (${rm.intentType}${rm.budgetHint ? ` · ${rm.budgetHint}` : ''})`;
+    detail = rm.postTitle;
+    if (rm.permalink) {
+      const a = create('a', 'Open Reddit Post ↗', 'btn-soft');
+      a.href = rm.permalink;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.style.cssText = 'text-decoration:none;font-size:12px;padding:6px 11px;border-radius:9px';
+      rightActs.append(a);
+    }
+  } else if (cm?.channel === 'new_domain') {
+    headline = `Newly Registered Domain · ${cm.certIssuedAt ? `SSL Issued ${cm.certIssuedAt}` : 'Live crt.sh Feed'}`;
+    detail = 'Discovered via Certificate Transparency logs right as their SSL certificate went live — prime launch-readiness & SEO prospect.';
+    if (cm.listingUrl) {
+      const a = create('a', 'View SSL Certificate (crt.sh) ↗', 'btn-soft');
+      a.href = cm.listingUrl;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.style.cssText = 'text-decoration:none;font-size:12px;padding:6px 11px;border-radius:9px';
+      rightActs.append(a);
+    }
+  } else if (cm?.channel === 'job_board') {
+    tone = 'blue';
+    headline = `Actively Hiring · ${cm.openRole || 'Open Role Spotted'}`;
+    detail = cm.resolvedStandaloneWebsite
+      ? `2-Hop Resolver traced this job post to their corporate site (${cm.resolvedStandaloneWebsite}). Pitch done-for-you execution faster than hiring full-time.`
+      : 'Click "Comb Site" to auto-trace their job board page to their standalone corporate website & decision-maker email.';
+    if (cm.listingUrl) {
+      const a = create('a', 'Open Job Post ↗', 'btn-soft');
+      a.href = cm.listingUrl;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.style.cssText = 'text-decoration:none;font-size:12px;padding:6px 11px;border-radius:9px';
+      rightActs.append(a);
+    }
+  } else if (['link_in_bio', 'directory', 'social_only'].includes(cm?.channel) || rentedCheck.isIntermediary) {
+    tone = cm?.hasStandaloneSite ? '' : 'warn';
+    const platName = cm?.rentedPlatform || rentedCheck.host || lead.platform || 'Rented Directory';
+    headline = cm?.hasStandaloneSite
+      ? `Discovered via ${platName} → Traced to ${cm.resolvedStandaloneWebsite}`
+      : `Rented Platform Alert · Operating on ${platName} (No Standalone Website Confirmed)`;
+    detail = cm?.hasStandaloneSite
+      ? `2-Hop Comber located their standalone domain (${cm.resolvedStandaloneWebsite}) from their ${platName} profile.`
+      : `This business relies on ${platName} instead of owning their own Google-indexed website or direct booking/storefront funnel.`;
+    const targetHref = cm?.listingUrl || lead.source;
+    if (targetHref && /^https?:\/\//i.test(targetHref)) {
+      const a = create('a', `Open ${platName} Profile ↗`, 'btn-soft');
+      a.href = targetHref;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.style.cssText = 'text-decoration:none;font-size:12px;padding:6px 11px;border-radius:9px';
+      rightActs.append(a);
+    }
+  } else if (cm?.badgeLabel) {
+    headline = `Discovery Signal · ${cm.badgeLabel}`;
+    detail = lead.about || 'Omnichannel buyer-intent lead.';
+  } else {
+    return null;
+  }
+
+  const banner = create('div', '', 'channel-origin-banner' + (tone ? ` ${tone}` : ''));
+  const main = create('div', '', 'channel-origin-main');
+  const titleRow = create('strong');
+  titleRow.append(iconEl('sparkles', 15), document.createTextNode(headline));
+  main.append(titleRow, create('small', detail));
+  banner.append(main);
+  if (rightActs.childNodes.length) banner.append(rightActs);
+  return banner;
+}
+function getBroadcastAudienceLeads(type) {
+  if (type === 'new') return leads.filter(l => l.email && !blocked(l.email) && !(l.threads?.length));
+  if (type === 'due') return leads.filter(l => l.email && !blocked(l.email) && leadStatus(l) === 'Follow-up due');
+  if (type === 'shopify') return leads.filter(l => l.email && !blocked(l.email) && l.platform === 'Shopify');
+  return leads.filter(l => l.email && !blocked(l.email));
+}
+
+function editTemplateModal(tpl = null) {
+  if (!requireTier(3, 'Custom Email Templates & Broadcast Campaigns', 'Create and edit custom outreach templates and send batch campaigns on Gold (Pro) and above.')) return;
+  const form = create('form', '', 'stack');
+  const nameInput = field('Template Name', 'name', tpl?.name || '', { required: true, maxLength: 80, placeholder: 'e.g. Initial Introduction' });
+  const descInput = field('Short Description', 'desc', tpl?.desc || '', { maxLength: 140, placeholder: 'e.g. Introduce your service to a new local lead' });
+  const subjInput = field('Email Subject', 'subject', tpl?.subject || 'Quick introduction to {{business_name}}', { required: true, maxLength: 160 });
+  const bodyInput = field('Email Body (supports {{business_name}}, {{city}}, {{industry}}, {{your_name}}, {{your_service}})', 'body', tpl?.body || 'Hi {{business_name}} team,\n\nI’m {{your_name}}...\n\nThanks,\n{{your_name}}', { type: 'textarea', required: true, maxLength: 16000 });
+  bodyInput.lastChild.style.minHeight = '160px';
+
+  const acts = create('div', '', 'actions');
+  acts.append(create('button', tpl ? 'Save Template' : 'Create Template'));
+  if (tpl && settings.templates.length > 1) {
+    acts.append(button('Delete Template', () => {
+      const idx = settings.templates.findIndex(t => t.id === tpl.id);
+      if (idx !== -1) {
+        settings.templates.splice(idx, 1);
+        if (selectedBroadcastTplId === tpl.id) selectedBroadcastTplId = settings.templates[0]?.id || '';
+        persist();
+        dialog.close();
+        report(`Deleted template "${tpl.name}".`);
+      }
+    }, 'danger'));
+  }
+
+  form.append(nameInput, descInput, subjInput, bodyInput, acts);
+  form.onsubmit = event => {
+    event.preventDefault();
+    const values = Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, v.trim()]));
+    if (!values.name || !values.subject || !values.body) return;
+    if (tpl) {
+      Object.assign(tpl, values);
+      report(`Updated template "${tpl.name}".`);
+    } else {
+      const created = { id: crypto.randomUUID(), ...values };
+      settings.templates.push(created);
+      selectedBroadcastTplId = created.id;
+      report(`Created template "${created.name}".`);
+    }
+    persist();
+    dialog.close();
+  };
+  show(tpl ? `Edit Template: ${tpl.name}` : 'New Email Template', form);
+}
+
+function enrollLeadsIntoSequence(seqId, targetLeads) {
+  if (!Array.isArray(settings.sequences)) settings.sequences = [];
+  let added = 0;
+  for (const l of targetLeads) {
+    if (!l?.id) continue;
+    if (settings.sequences.some(e => e.leadId === l.id && e.seqId === seqId && e.status === 'active')) continue;
+    settings.sequences.unshift({
+      id: crypto.randomUUID(),
+      seqId,
+      leadId: l.id,
+      currentStep: 1,
+      status: 'active',
+      enrolledAt: Date.now(),
+      nextDueAt: Date.now()
+    });
+    added++;
+  }
+  if (added > 0) persist();
+  return added;
+}
+
+function advanceSequenceEnrollment(enrollment, seq) {
+  const nextStepNum = (enrollment.currentStep || 1) + 1;
+  const nextStepObj = seq.steps.find(s => s.step === nextStepNum);
+  const prevStepObj = seq.steps.find(s => s.step === enrollment.currentStep);
+  if (!nextStepObj) {
+    enrollment.status = 'completed';
+    enrollment.completedAt = Date.now();
+  } else {
+    const dayDiff = Math.max(1, (nextStepObj.dayOffset || nextStepNum) - (prevStepObj?.dayOffset || 0));
+    enrollment.currentStep = nextStepNum;
+    enrollment.nextDueAt = Date.now() + dayDiff * 86400000;
+  }
+  persist();
+}
+
+function renderBroadcast() {
+  const container = $('#broadcast-content');
+  if (!container) return;
+
+  const top = create('div', '', 'heading section-title');
+  const titleWrap = create('div');
+  titleWrap.append(
+    create('h1', 'Multichannel Campaigns, Sequences & Cold Calls'),
+    create('p', 'Combine personalized cold emails, cold calls with battlecards, and social touchpoints to book up to 24% more meetings.')
+  );
+  const topActs = create('div', '', 'actions');
+  topActs.append(
+    btnWithIcon('search', 'Build List in B2B DB', () => {
+      discoverMode = 'b2b';
+      location.hash = '#discover';
+      syncDiscoverModeUi();
+    }, 'btn-soft'),
+    btnWithIcon('plus', 'New Email Template', () => editTemplateModal(null))
+  );
+  top.append(titleWrap, topActs);
+
+  const viewTabs = create('div', '', 'seq-tabs');
+  for (const [vKey, ico, lbl] of [
+    ['sequences', 'layers', '5 Multichannel Sequences (Email + Call + DM)'],
+    ['broadcast', 'send', '1-Click Email Broadcast'],
+    ['playbook', 'sparkles', 'Cold Email & Cold Call Playbook']
+  ]) {
+    const b = btnWithIcon(ico, lbl, () => { campaignView = vKey; renderBroadcast(); }, campaignView === vKey ? '' : 'btn-soft', 14);
+    viewTabs.append(b);
+  }
+
+  if (campaignView === 'sequences') {
+    const split = create('div', '', 'broadcast-grid');
+
+    // Left: 5 Pre-Built Multichannel Sequences
+    const seqCatalogCard = create('article', '', 'surface card-pad stack');
+    seqCatalogCard.append(create('h2', '5 Proven Multichannel Sequences'), create('p', 'Select a sequence, choose a target audience or folder, and enroll prospects.', 'small'));
+    const currentSeq = SALES_SEQUENCES_CATALOG.find(s => s.id === selectedSeqId) || SALES_SEQUENCES_CATALOG[0];
+    selectedSeqId = currentSeq.id;
+
+    for (const seq of SALES_SEQUENCES_CATALOG) {
+      const active = seq.id === selectedSeqId;
+      const card = create('div', '', 'tpl-card' + (active ? ' active' : ''));
+      card.onclick = () => { selectedSeqId = seq.id; renderBroadcast(); };
+      const h = create('div', '', 'heading');
+      h.style.margin = '0 0 6px';
+      h.append(create('strong', seq.name), create('span', seq.badge, 'pill'));
+      card.append(h, create('p', seq.targetFit, 'small'));
+      const stepsWrap = create('div', '', 'stack');
+      stepsWrap.style.gap = '6px';
+      if (active) {
+        for (const st of seq.steps) {
+          const sr = create('div', '', 'seq-step-row');
+          sr.append(
+            create('span', String(st.step), 'seq-step-num'),
+            create('div', `Day ${st.dayOffset} · [${st.channel.toUpperCase()}] ${st.title}`)
+          );
+          stepsWrap.append(sr);
+        }
+        card.append(stepsWrap);
+      }
+      seqCatalogCard.append(card);
+    }
+
+    // Right: Enroll Leads + Execute Due Multichannel Touchpoints
+    const rightCol = create('div', '', 'stack');
+    const enrollCard = create('article', '', 'surface card-pad stack');
+    enrollCard.append(create('h2', `Enroll Leads in "${currentSeq.name}"`));
+
+    const hotLeads = leads.filter(l => scoreLead(l, settings, getUserTierLevel()).score >= 68 && l.classification !== 'bounced' && l.classification !== 'unsubscribe');
+    const allContactable = leads.filter(l => (l.email || l.phone) && l.classification !== 'bounced' && l.classification !== 'unsubscribe');
+    const folderNames = [...new Set(leads.map(l => (l.folder || '').trim()).filter(Boolean))];
+    const audOpts = {
+      hot: `Hot & Warm Leads — AI Score 68+ (${hotLeads.length})`,
+      all_contactable: `All Contactable Leads — Email or Phone (${allContactable.length})`,
+      ...Object.fromEntries(folderNames.map(f => [`folder:${f}`, `Folder: ${f} (${leads.filter(l => (l.folder || '').trim() === f).length})`]))
+    };
+    const audSel = selectField('Target Prospect List', 'seqAud', audOpts, 'hot');
+    const enrollBtn = btnWithIcon('zap', 'Enroll Prospects into Sequence', () => {
+      if (getUserTierLevel() < 3 && !requireTier(3, 'Multichannel Automated & Call Sequences', 'Launch multi-step Email + Cold Call + Social DM sequences on Gold (Pro) and above.')) return;
+      const val = audSel.lastChild.value;
+      const chosen = val === 'hot'
+        ? hotLeads
+        : val === 'all_contactable'
+          ? allContactable
+          : leads.filter(l => (l.folder || '').trim() === val.slice(7));
+      if (!chosen.length) { report('No eligible leads in the selected list.', true); return; }
+      const count = enrollLeadsIntoSequence(currentSeq.id, chosen);
+      renderBroadcast();
+      report(count ? `Enrolled ${count} prospect(s) into "${currentSeq.name}"!` : 'Selected prospects are already active in this sequence.');
+    });
+    enrollCard.append(audSel, enrollBtn);
+
+    // Active Touchpoint Execution Queue
+    const queueCard = create('article', '', 'surface card-pad stack');
+    const activeEnrollments = (settings.sequences || []).filter(e => e.status === 'active');
+    const dueEnrollments = activeEnrollments.filter(item => !item.nextDueAt || item.nextDueAt <= Date.now());
+    queueCard.append(
+      create('h2', `Due Touchpoints (${dueEnrollments.length})`),
+      create('p', 'Execute email, phone call, and DM steps. Sequences automatically pause when a lead replies or bounces.', 'small')
+    );
+    if (dueEnrollments.length) {
+      const qWrap = create('div', '', 'stack');
+      for (const enr of dueEnrollments.slice(0, 25)) {
+        const lead = leads.find(l => l.id === enr.leadId);
+        const seq = SALES_SEQUENCES_CATALOG.find(s => s.id === enr.seqId) || SALES_SEQUENCES_CATALOG[0];
+        if (!lead) continue;
+        if (lead.replied || ['interested', 'bounced', 'unsubscribe', 'declined'].includes(lead.classification)) {
+          enr.status = 'paused_outcome';
+          continue;
+        }
+        const stepObj = seq.steps.find(s => s.step === enr.currentStep) || seq.steps[0];
+        const row = create('div', '', 'seq-step-row');
+        row.style.justifyContent = 'space-between';
+        row.style.alignItems = 'center';
+        const info = create('div');
+        info.append(
+          create('strong', `${lead.name} — Step ${stepObj.step}/${seq.steps.length}: ${stepObj.title}`),
+          create('div', `${seq.name} · Channel: ${stepObj.channel.toUpperCase()} · ${lead.email || lead.phone || 'No direct contact'}`, 'small')
+        );
+        const acts = create('div', '', 'actions');
+        if (stepObj.channel === 'email') {
+          acts.append(btnWithIcon('mail', 'Send Email', () => {
+            const step = enr.currentStep;
+            compose(lead, null, null, {
+              subject: interpolateTemplate(stepObj.subject || '', lead),
+              body: interpolateTemplate(stepObj.body || '', lead),
+              onSent: () => {
+                if (enr.status === 'active' && enr.currentStep === step) advanceSequenceEnrollment(enr, seq);
+              }
+            });
+          }, 'btn-soft', 13));
+        } else if (stepObj.channel === 'call') {
+          acts.append(btnWithIcon('phone', 'Call & Script', () => {
+            openColdCallCockpit(lead, () => {
+              advanceSequenceEnrollment(enr, seq);
+              renderBroadcast();
+            });
+          }, '', 13));
+        } else {
+          acts.append(btnWithIcon('copy', 'Copy DM & Complete', async () => {
+            try { await navigator.clipboard.writeText(interpolateTemplate(stepObj.body || '', lead)); }
+            catch { report('Could not copy the message.', true); return; }
+            advanceSequenceEnrollment(enr, seq);
+            renderBroadcast();
+            report(`Copied DM message for ${lead.name} & advanced sequence!`);
+          }, 'btn-soft', 13));
+        }
+        acts.append(button('Skip', () => { advanceSequenceEnrollment(enr, seq); renderBroadcast(); }, true));
+        row.append(info, acts);
+        qWrap.append(row);
+      }
+      queueCard.append(qWrap);
+    } else if (activeEnrollments.length) {
+      queueCard.append(create('p', 'Your remaining touchpoints are scheduled for a later date.', 'small'));
+    } else {
+      queueCard.append(empty('layers', 'No active sequence touchpoints yet', 'Enroll a folder or your Hot AI-Scored leads above to start booking meetings.'));
+    }
+
+    rightCol.append(enrollCard, queueCard);
+    split.append(seqCatalogCard, rightCol);
+    container.replaceChildren(top, viewTabs, split);
+    return;
+  }
+
+  if (campaignView === 'playbook') {
+    const sampleLead = leads[0] || { name: 'Bright Smile Dental', city: 'Austin', industry: 'Dentists', searchRank: 26 };
+    const pb = generateColdCallPlaybook(sampleLead, settings);
+    const wrap = create('div', '', 'stack');
+    const tipsGrid = create('div', '', 'playbook-strip');
+    for (const tip of STARTER_LEADGEN_TIPS) {
+      const c = create('article', '', 'playbook-card');
+      c.append(create('h3', tip.title), create('p', tip.summary));
+      tipsGrid.append(c);
+    }
+    const callGuide = create('article', '', 'surface card-pad stack');
+    callGuide.append(
+      create('h2', `Sample Cold Calling Script (Previewing: ${sampleLead.name})`),
+      create('p', 'Open any lead\'s Dossier or Sequence step and click "Call & Script" to generate a live script customized to their exact audit findings.', 'small')
+    );
+    const sBox = create('div', '', 'call-script-box');
+    for (const [k, v] of [['Opener', pb.opener], ['Observation Hook', pb.hook], ['Discovery Question', pb.qualifyQuestion], ['10-Min Meeting Close', pb.closeCta]]) {
+      const step = create('div', '', 'call-script-step');
+      step.append(create('small', k), create('div', v));
+      sBox.append(step);
+    }
+    const bGrid = create('div', '', 'battlecard-grid');
+    for (const ob of pb.objections) {
+      const bc = create('div', '', 'battlecard');
+      bc.append(create('strong', ob.objection), create('div', ob.response));
+      bGrid.append(bc);
+    }
+    callGuide.append(sBox, bGrid);
+    wrap.append(tipsGrid, callGuide);
+    container.replaceChildren(top, viewTabs, wrap);
+    return;
+  }
+
+  const grid = create('div', '', 'broadcast-grid');
+
+  // Left: Email Templates as rich interactive cards
+  const leftCard = create('article', '', 'surface card-pad');
+  const leftHead = create('div', '', 'heading');
+  leftHead.style.margin = '0';
+  leftHead.append(create('h2', `Email Templates (${settings.templates.length})`), btnWithIcon('plus', 'Add', () => editTemplateModal(null), 'btn-soft', 14));
+  leftCard.append(leftHead);
+
+  const tplList = create('div', '', 'stack');
+  const currentTpl = settings.templates.find(t => t.id === selectedBroadcastTplId) || settings.templates[0];
+  selectedBroadcastTplId = currentTpl.id;
+  const tplStyles = [
+    ['fileText', 'mint'],
+    ['sparkles', 'blue'],
+    ['megaphone', 'amber']
+  ];
+
+  settings.templates.forEach((tpl, idx) => {
+    const [icoName, colorClass] = tplStyles[idx % tplStyles.length];
+    const isActive = tpl.id === selectedBroadcastTplId;
+    const card = create('article', '', 'tpl-card' + (isActive ? ' active' : ''));
+    card.onclick = () => { selectedBroadcastTplId = tpl.id; renderBroadcast(); };
+
+    const head = create('div', '', 'tpl-card-head');
+    const left = create('div', '', 'tpl-pick-left');
+    const badge = create('div', '', `tpl-badge ${colorClass}`);
+    badge.append(iconEl(icoName, 19));
+    const textWrap = create('div');
+    textWrap.style.minWidth = '0';
+    textWrap.append(create('strong', tpl.name), create('div', tpl.subject, 'tpl-subj'));
+    left.append(badge, textWrap);
+    head.append(left);
+    if (isActive) {
+      const selPill = create('span', '', 'pill');
+      selPill.append(iconEl('check', 12), document.createTextNode('Selected'));
+      head.append(selPill);
+    }
+
+    const snippet = create('p', tpl.desc || tpl.body.replace(/\s+/g, ' ').slice(0, 130), 'tpl-snippet');
+
+    const foot = create('div', '', 'tpl-card-foot');
+    const footActs = create('div', '', 'actions');
+    footActs.onclick = e => e.stopPropagation();
+    footActs.append(
+      button(isActive ? 'Active in Composer' : 'Use Template', () => { selectedBroadcastTplId = tpl.id; renderBroadcast(); }, isActive ? 'btn-soft' : true),
+      button('Edit', () => editTemplateModal(tpl), true)
+    );
+    if (settings.templates.length > 1) {
+      footActs.append(button('Delete', () => {
+        settings.templates.splice(idx, 1);
+        if (selectedBroadcastTplId === tpl.id) selectedBroadcastTplId = settings.templates[0]?.id || '';
+        persist();
+        report(`Deleted template "${tpl.name}".`);
+      }, 'danger'));
+    }
+    foot.append(footActs);
+
+    card.append(head, snippet, foot);
+    tplList.append(card);
+  });
+  leftCard.append(tplList);
+
+  // Right: Create Campaign
+  const rightCard = create('article', '', 'surface card-pad');
+  rightCard.append(create('h2', 'Create Campaign'));
+
+  const tplSelect = selectField('Select Template', 'tpl', Object.fromEntries(settings.templates.map(t => [t.id, t.name])), selectedBroadcastTplId);
+  tplSelect.lastChild.onchange = e => { selectedBroadcastTplId = e.target.value; renderBroadcast(); };
+
+  const allVerified = getBroadcastAudienceLeads('verified');
+  const newOnly = getBroadcastAudienceLeads('new');
+  const dueOnly = getBroadcastAudienceLeads('due');
+  const shopifyOnly = getBroadcastAudienceLeads('shopify');
+
+  const audSelect = selectField('Recipients', 'audience', {
+    verified: `All Verified Leads (${allVerified.length})`,
+    new: `Ready to Email / Not Contacted (${newOnly.length})`,
+    due: `Follow-up Due Leads (${dueOnly.length})`,
+    shopify: `Shopify Stores with Email (${shopifyOnly.length})`
+  }, broadcastAudience);
+  audSelect.lastChild.onchange = e => { broadcastAudience = e.target.value; renderBroadcast(); };
+
+  const targetLeads = getBroadcastAudienceLeads(broadcastAudience);
+  const sampleLead = targetLeads[0] || { name: 'TechCorp Solutions', city: 'Lagos', industry: 'Technology' };
+
+  const subjectInput = field('Subject Preview', 'subj', interpolateTemplate(currentTpl.subject, sampleLead));
+  const bodyInput = field('Message Template', 'body', interpolateTemplate(currentTpl.body, { name: '{{business_name}}', city: '{{city}}', industry: '{{industry}}' }), { type: 'textarea' });
+  bodyInput.lastChild.style.minHeight = '140px';
+  const broadcastAtts = createAttachmentPicker();
+
+  const progressText = create('p', '', 'small');
+  const activeBroadcastTier = getActiveTier();
+  const maxBatch = activeBroadcastTier.maxBroadcastRecipients;
+  const cappedLeads = maxBatch === null ? targetLeads : targetLeads.slice(0, Math.max(0, maxBatch || 50));
+  const sendBtn = button(
+    broadcastSending
+      ? 'Sending Campaign…'
+      : `Send Campaign (${cappedLeads.length} recipient${cappedLeads.length === 1 ? '' : 's'}${activeBroadcastTier.level < 3 ? ' · Pro+' : ''})`,
+    async () => {
+      if (!requireTier(3, 'Email Broadcast Campaigns', 'Send personalized multi-recipient Gmail broadcast campaigns on Gold (Pro) and above.')) return;
+      if (!account.mailbox) { report('Connect your Gmail account in Settings first.', true); return; }
+      if (!cappedLeads.length) { report('No eligible recipients with verified emails in this audience.', true); return; }
+      const rawSubj = subjectInput.lastChild.value.trim();
+      const rawBody = bodyInput.lastChild.value.trim();
+      if (!rawSubj || !rawBody) { report('Enter a campaign subject and message.', true); return; }
+
+      broadcastSending = true;
+      sendBtn.disabled = true;
+      let sentCount = 0;
+      let failedCount = 0;
+      const attachments = broadcastAtts.getAttachments();
+
+      for (let i = 0; i < cappedLeads.length; i++) {
+        const lead = cappedLeads[i];
+        progressText.textContent = `Sending ${i + 1} of ${cappedLeads.length}: ${lead.name} (${lead.email})…`;
+        const finalSubj = interpolateTemplate(currentTpl.subject, lead);
+        const finalBody = interpolateTemplate(rawBody, lead)
+          .replace(/\[your name\]/gi, settings.senderName || 'Team')
+          .replace(/\[your service\]/gi, settings.senderService || 'our services')
+          .replace(/\[specific opportunity\]/gi, 'growing your online presence');
+        try {
+          const sent = await api('/api/send', {
+            leadId: lead.id,
+            to: lead.email,
+            subject: finalSubj,
+            body: finalBody,
+            attachments,
+            templateName: currentTpl.name,
+            requestId: crypto.randomUUID()
+          });
+          if (!lead.threads) lead.threads = [];
+          lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: finalSubj, time: Date.now(), to: lead.email });
+          if (!lead.due && settings.defaultFollowUpDays > 0) lead.due = futureDateString(settings.defaultFollowUpDays);
+          if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
+          sentCount++;
+        } catch (err) {
+          failedCount++;
+          if (err.message.includes('limit')) {
+            report(err.message, true);
+            break;
+          }
+        }
+      }
+      broadcastSending = false;
+      broadcastAtts.clear();
+      persist();
+      pushNotification({
+        icon: 'megaphone',
+        tone: failedCount ? 'amber' : 'blue',
+        title: `Broadcast campaign complete (${sentCount} sent)`,
+        sub: `${currentTpl.name} · ${sentCount} delivered${failedCount ? `, ${failedCount} failed` : ''}`,
+        targetHash: '#inbox'
+      });
+      report(`Campaign finished: ${sentCount} sent, ${failedCount} failed.`);
+    }
+  );
+  sendBtn.disabled = broadcastSending || !targetLeads.length;
+  if (!account.mailbox) {
+    progressText.textContent = 'Connect your Gmail account in Settings to send campaigns.';
+  }
+
+  rightCard.append(tplSelect, audSelect, subjectInput, bodyInput, broadcastAtts.el, progressText, sendBtn);
+  grid.append(leftCard, rightCard);
+  container.replaceChildren(top, viewTabs, grid);
+}
+
+/* ---------------- SPLIT-PANE INBOX (Grouped by Email Address — Unified Chat History) ---------------- */
+const threadKey = conversation => conversation.mailbox + ':' + conversation.id;
+const outgoing = () => leads.flatMap(lead => (lead.threads || []).map(conversation => ({ lead, conversation })));
+
+function getInboxGroups() {
+  if (!account.mailbox) return [];
+  const allItems = outgoing().filter(item => item.conversation.mailbox === account.mailbox);
+  const byEmail = new Map();
+  for (const entry of allItems) {
+    const emailAddr = norm(entry.conversation.to || entry.lead.email) || threadKey(entry.conversation);
+    let group = byEmail.get(emailAddr);
+    if (!group) {
+      group = {
+        key: emailAddr,
+        email: entry.conversation.to || entry.lead.email || '',
+        lead: entry.lead,
+        entries: [],
+        latestTime: 0,
+        latestEntry: entry,
+        hasReply: false,
+        unread: false,
+        messages: []
+      };
+      byEmail.set(emailAddr, group);
+    }
+    group.entries.push(entry);
+    const tMsgs = messages.get(threadKey(entry.conversation)) || [];
+    const lastMsgTime = tMsgs.length ? Math.max(...tMsgs.map(m => Number(m.time) || 0)) : 0;
+    const entryTime = Math.max(Number(entry.conversation.time) || 0, lastMsgTime);
+    if (entryTime >= group.latestTime) {
+      group.latestTime = entryTime;
+      group.latestEntry = entry;
+      group.lead = entry.lead;
+    }
+    if (entry.conversation.unread) group.unread = true;
+    if (tMsgs.some(m => !m.sent) || entry.lead.replied) group.hasReply = true;
+  }
+
+  // Merge and chronologically sort all messages per email address
+  for (const group of byEmail.values()) {
+    const seenIds = new Set();
+    const merged = [];
+    for (const { conversation } of group.entries) {
+      const tMsgs = messages.get(threadKey(conversation)) || [];
+      for (const m of tMsgs) {
+        if (m.id && seenIds.has(m.id)) continue;
+        if (m.id) seenIds.add(m.id);
+        merged.push({ ...m, _conversation: conversation });
+      }
+    }
+    merged.sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+    group.messages = merged;
+  }
+
+  return [...byEmail.values()].sort((a, b) => b.latestTime - a.latestTime);
+}
+
+function renderInbox() {
+  const container = $('#inbox-content');
+  if (!container) return;
+
+  const top = create('div', '', 'heading section-title inbox-page-header');
+  const titleWrap = create('div');
+  const statusPill = create('span', '', account.mailbox ? 'pill' : 'pill wait');
+  statusPill.append(create('i', '', 'status-dot'), document.createTextNode(account.mailbox ? `Connected: ${account.mailbox}` : 'Gmail not connected'));
+  const titleRow = create('div', '', 'actions');
+  titleRow.append(create('h1', 'Outreach Inbox'), statusPill);
+  titleWrap.append(titleRow);
+  const topActions = create('div', '', 'actions');
+  topActions.append(
+    btnWithIcon('mail', 'Send Test Email', () => composeDirectEmail({
+      defaultTo: account.mailbox || currentUser?.email || '',
+      defaultSubject: 'Test email from Job Hunta',
+      defaultBody: `Hi ${currentUser?.name || 'there'},\n\nThis is a test email sent from your Job Hunta outreach workspace to verify that Gmail sending and attachments are working properly.\n\nBest regards,\n${settings.senderName || currentUser?.name || 'Job Hunta'}`
+    }), 'btn-soft'),
+    btnWithIcon('plus', 'Compose Email', () => composeDirectEmail()),
+    btnWithIcon('refresh', refreshing ? 'Refreshing…' : 'Refresh Inbox', () => refresh(true), true)
+  );
+  top.append(titleWrap, topActions);
+
+  if (!account.mailbox) {
+    container.replaceChildren(top, empty('mail', 'Connect your Gmail account', 'Go to Settings to connect your Gmail account and view replies here.'));
+    return;
+  }
+
+  const allGroups = getInboxGroups();
+  const repliedCount = allGroups.filter(g => g.hasReply).length;
+  const searchTerm = norm(inboxSearchQuery);
+  const filteredGroups = allGroups.filter(g => {
+    if (inboxFilter === 'replied' && !g.hasReply) return false;
+    if (inboxFilter === 'sent' && g.hasReply) return false;
+    if (searchTerm) {
+      const hay = [
+        g.lead?.name,
+        g.email,
+        g.latestEntry?.conversation?.subject,
+        g.messages.at(-1)?.body
+      ].map(norm).join(' ');
+      if (!hay.includes(searchTerm)) return false;
+    }
+    return true;
+  });
+
+  // Resolve selected group (accepts either email key or legacy threadKey)
+  let activeGroup = allGroups.find(g => g.key === selectedInboxKey || g.entries.some(e => threadKey(e.conversation) === selectedInboxKey));
+  if (!activeGroup && filteredGroups[0]) {
+    activeGroup = filteredGroups[0];
+    selectedInboxKey = activeGroup.key;
+  }
+
+  const isThreadActive = mobileInboxView === 'thread' && Boolean(activeGroup);
+  container.classList.toggle('mob-thread-active', isThreadActive);
+  const shellClass = `surface inbox-shell ${isThreadActive ? 'mob-view-thread' : 'mob-view-list'}${mobileContextOpen ? ' mob-ctx-open' : ''}`;
+  const shell = create('div', '', shellClass);
+
+  // 1. LEFT PANE: Filterable Conversation List (1 unified row per email address)
+  const listPane = create('div', '', 'inbox-list-pane');
+  const searchWrap = create('div', '', 'inbox-search-wrap');
+  const searchBox = create('div', '', 'inbox-search-box');
+  const searchIco = create('span', '', 'search-ico');
+  searchIco.append(iconEl('search', 14));
+  const convSearchInput = create('input');
+  convSearchInput.type = 'search';
+  convSearchInput.placeholder = 'Filter conversations…';
+  convSearchInput.value = inboxSearchQuery;
+  convSearchInput.setAttribute('aria-label', 'Filter inbox conversations');
+  convSearchInput.oninput = e => {
+    inboxSearchQuery = e.target.value;
+    const pos = e.target.selectionStart;
+    renderInbox();
+    const nextInp = $('#inbox-content .inbox-search-box input');
+    if (nextInp) { nextInp.focus(); try { nextInp.setSelectionRange(pos, pos); } catch {} }
+  };
+  searchBox.append(searchIco, convSearchInput);
+  searchWrap.append(searchBox);
+
+  const tabsRow = create('div', '', 'inbox-tabs');
+  [['all', `All (${allGroups.length})`], ['replied', `Replies (${repliedCount})`], ['sent', 'Sent']].forEach(([key, lbl]) => {
+    const t = create('button', lbl, 'inbox-tab' + (inboxFilter === key ? ' active' : ''));
+    t.type = 'button';
+    t.onclick = () => { inboxFilter = key; renderInbox(); };
+    tabsRow.append(t);
+  });
+
+  const itemsWrap = create('div', '', 'inbox-items');
+  if (filteredGroups.length) {
+    for (const group of filteredGroups) {
+      const { lead, latestEntry } = group;
+      const isSelected = activeGroup && activeGroup.key === group.key;
+      const rowEl = create('div', '', 'inbox-item' + (isSelected ? ' active' : ''));
+      const body = create('div', '', 'inbox-item-body');
+      if (isSelected) body.append(create('div', 'SELECTED', 'inbox-item-selected-tag'));
+      const rTop = create('div', '', 'inbox-item-top');
+      rTop.append(
+        create('strong', lead.name),
+        create('small', formatRelativeTime(group.latestTime) || new Date(group.latestTime || Date.now()).toLocaleDateString())
+      );
+      const rSub = create('div', group.email || latestEntry.conversation.subject, 'inbox-item-sub');
+      const lastMsg = group.messages.at(-1);
+      const snippetText = (lastMsg?.body || latestEntry.conversation.subject || '').replace(/\s+/g, ' ').trim().slice(0, 72);
+      const rPrev = create('div', snippetText, 'inbox-item-preview');
+
+      const rBadges = create('div', '', 'actions');
+      rBadges.style.marginTop = '5px';
+      if (group.unread) rBadges.append(create('span', 'New Reply', 'pill'));
+      else if (group.hasReply) rBadges.append(create('span', 'Replied', 'pill'));
+      else rBadges.append(create('span', `${Math.max(1, group.messages.length)} sent`, 'pill neutral'));
+      if (lead.platform && lead.platform !== 'Custom / Website') {
+        rBadges.append(create('span', lead.platform, 'pill neutral'));
+      }
+      if (lead.due) rBadges.append(create('span', `Follow-up: ${lead.due}`, 'pill wait'));
+
+      body.append(rTop, rSub, rPrev, rBadges);
+      rowEl.append(makeAvatar(lead), body);
+      rowEl.onclick = async () => {
+        selectedInboxKey = group.key;
+        mobileInboxView = 'thread';
+        mobileContextOpen = false;
+        let clearedUnread = false;
+        for (const e of group.entries) {
+          if (e.conversation.unread) { e.conversation.unread = false; clearedUnread = true; }
+        }
+        if (clearedUnread) persist();
+        renderInbox();
+        try {
+          await Promise.allSettled(group.entries.map(e => syncThread(e.lead, e.conversation)));
+          renderInbox();
+        } catch {}
+      };
+      itemsWrap.append(rowEl);
+    }
+  } else {
+    itemsWrap.append(empty('mail', 'No conversations', searchTerm ? 'No conversations match your filter.' : 'Send an email to a lead or click "Send Test Email" above to start a thread.'));
+  }
+  listPane.append(searchWrap, tabsRow, itemsWrap);
+
+  // 2. CENTER PANE: Unified Directional Chat-Style Thread & Docked Composer
+  const threadPane = create('div', '', 'inbox-thread-pane');
+  const contextPane = create('aside', '', 'inbox-context-pane');
+
+  if (!activeGroup) {
+    threadPane.append(empty('mail', 'Select a conversation', 'Pick a contact from the left to read messages and reply.'));
+    contextPane.append(create('h3', 'Lead Context'), create('p', 'Select a conversation to view audit scores, persona pitch angles, and quick proposal actions.', 'small'));
+  } else {
+    const { lead, latestEntry, messages: unifiedMsgs } = activeGroup;
+    const conversation = latestEntry.conversation;
+    const { persona: activePersona, addedTools: activeAddedTools } = getCurrentPersonaState();
+    const threadHead = create('div', '', 'inbox-thread-head');
+
+    const headTopRow = create('div', '', 'inbox-thread-top');
+    const mobBackBtn = create('button', '', 'inbox-mob-back');
+    mobBackBtn.type = 'button';
+    mobBackBtn.setAttribute('aria-label', 'Back to conversations');
+    mobBackBtn.append(iconEl('chevronLeft', 18));
+    mobBackBtn.onclick = () => {
+      mobileInboxView = 'list';
+      mobileContextOpen = false;
+      renderInbox();
+    };
+    const headAvatar = makeAvatar(lead);
+    const headTitle = create('div', '', 'inbox-thread-title');
+    headTitle.append(
+      create('h2', lead.name || conversation.subject),
+      create('div', `${activeGroup.email} · ${conversation.subject}`, 'small')
+    );
+    const mobCtxBtn = create('button', mobileContextOpen ? 'Context ▲' : 'Context ▾', 'inbox-mob-ctx-btn');
+    mobCtxBtn.type = 'button';
+    mobCtxBtn.onclick = () => {
+      mobileContextOpen = !mobileContextOpen;
+      renderInbox();
+    };
+    headTopRow.append(mobBackBtn, headAvatar, headTitle, mobCtxBtn);
+
+    const headControls = create('div', '', 'inbox-thread-controls');
+    const dueInput = create('input');
+    dueInput.type = 'date';
+    dueInput.value = lead.due || '';
+    dueInput.title = 'Schedule follow-up reminder';
+    dueInput.setAttribute('aria-label', 'Follow-up date');
+    dueInput.style.cssText = 'width:auto;padding:6px 10px;font-size:12.5px;border-radius:9px';
+    dueInput.onchange = () => {
+      lead.due = dueInput.value;
+      persist();
+      report(lead.due ? `Follow-up scheduled for ${lead.name} on ${lead.due}.` : `Cleared follow-up reminder for ${lead.name}.`);
+    };
+    const statusSelect = classify(lead, unifiedMsgs.at(-1)?._conversation || conversation);
+    headControls.append(dueInput, statusSelect);
+    threadHead.append(headTopRow, headControls);
+
+    // Compact Mobile Diagnostic Strip (visible on <= 860px right below thread header)
+    const mobStrip = create('div', '', 'inbox-mob-strip');
+    const mobStripPills = create('div', '', 'inbox-mob-strip-pills');
+    if (lead.website) {
+      const perfScore = getLeadPerformanceScore(lead);
+      mobStripPills.append(create('span', `Audit ${perfScore}/100`, perfScore < 60 ? 'pill warn' : perfScore < 78 ? 'pill wait' : 'pill'));
+    } else {
+      mobStripPills.append(create('span', 'No Website', 'pill warn'));
+    }
+    if (lead.searchRank) {
+      mobStripPills.append(create('span', `Rank #${lead.searchRank}`, lead.searchRank >= 21 ? 'pill warn' : lead.searchRank >= 11 ? 'pill wait' : 'pill neutral'));
+    }
+    if (lead.platform && lead.platform !== 'Custom / Website') {
+      mobStripPills.append(create('span', lead.platform, 'pill neutral'));
+    }
+    const mobPackLink = button('4-Phase Pack →', () => {
+      if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
+        lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+      }
+      activeBusinessId = lead.id;
+      dossierTab = 'solution';
+      location.hash = '#business';
+      renderBusinessPage();
+    }, 'link-btn');
+    mobStrip.append(mobStripPills, mobPackLink);
+
+    const msgsWrap = create('div', '', 'inbox-messages');
+    if (unifiedMsgs.length) {
+      for (const m of unifiedMsgs) {
+        const mail = create('article', '', 'mail' + (m.sent ? ' outgoing' : ''));
+        const mHead = create('div', '', 'mail-head');
+        const mSender = create('div', '', 'mail-sender');
+        const senderMeta = create('div');
+        senderMeta.append(
+          create('h3', m.sent ? `You → ${m.to || activeGroup.email}` : (m.from || lead.name)),
+          create('small', new Date(m.time).toLocaleString())
+        );
+        mSender.append(senderMeta);
+        mHead.append(mSender);
+        if (!m.sent) {
+          mHead.append(create('span', 'Client Reply', 'pill'));
+        }
+        mail.append(mHead, create('p', m.body));
+        msgsWrap.append(mail);
+      }
+    } else {
+      msgsWrap.append(create('p', 'Loading messages… (or click Refresh Inbox)', 'small'));
+    }
+
+    const replyForm = create('form', '', 'reply-box-wrap');
+    const replyAtts = createAttachmentPicker();
+    const attBar = replyAtts.el.querySelector('.attach-bar');
+    const attBtn = attBar?.querySelector('button');
+    const attInput = attBar?.querySelector('input[type="file"]');
+    const attChips = replyAtts.el.querySelector('.attach-chips');
+
+    const chipsRow = create('div', '', 'reply-chips-row');
+    if (attBtn) {
+      attBtn.replaceChildren(iconEl('paperclip', 13), document.createTextNode('Attach'));
+      chipsRow.append(attBtn);
+    }
+    if (attInput) chipsRow.append(attInput);
+
+    const loadSolutionBtn = btnWithIcon('sparkles', `Insert 4-Phase Pack${getUserTierLevel() < 4 ? ' [Agency+]' : ''}`, () => {
+      if (!requireTier(4, 'One-Click Inbox Solution Pack Insertion', 'Insert a complete 4-phase turnaround proposal directly into any client reply thread on Premium (Agency) and Diamond plans.')) return;
+      if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
+        lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+      }
+      replyBox.value = lead.solutionPack.replyProposalBody;
+      replyBox.focus();
+      report(`Loaded 4-phase Solution Pack proposal for ${lead.name} into reply box.`);
+    }, 'btn-soft', 13);
+    const attachProofBtn = btnWithIcon('fileText', 'Attach Research Proof', () => {
+      if (!requireTier(2, 'Attach Visual Research Evidence Report', 'Attach visual research reports and files directly in Gmail on Silver (Starter) and above.')) return;
+      const att = makeResearchHtmlAttachment(lead);
+      replyAtts.addFilePayload(att);
+      if (!replyBox.value.trim()) {
+        replyBox.value = `Hi ${lead.name} team,\n\nI’ve attached our visual Research & Audit Evidence report (${att.filename}) showing the exact pages, links, and visuals we reviewed on your site.\n\nLet me know if you have any questions!\n\nBest,\n${settings.senderName || currentUser?.name || ''}`;
+      }
+      replyBox.focus();
+      report(`Attached ${att.filename} to reply.`);
+    }, 'btn-soft', 13);
+    chipsRow.append(loadSolutionBtn, attachProofBtn);
+
+    const inputRow = create('div', '', 'reply-input-row');
+    const replyBox = create('textarea');
+    replyBox.placeholder = `Write a reply…`;
+    replyBox.required = true;
+    const latestMessage = unifiedMsgs.at(-1);
+    const replyConversation = latestMessage?._conversation || conversation;
+    const draftKey = JSON.stringify([threadKey(replyConversation), latestMessage?.id]);
+    replyBox.value = inboxCopilotDrafts.get(draftKey) || '';
+    replyBox.addEventListener('input', () => {
+      if (inboxCopilotDrafts.has(draftKey)) inboxCopilotDrafts.set(draftKey, replyBox.value);
+    });
+    const sendReplyBtn = create('button', '', 'reply-send-btn');
+    sendReplyBtn.type = 'submit';
+    sendReplyBtn.append(iconEl('send', 14), document.createTextNode('Send'));
+    inputRow.append(replyBox, sendReplyBtn);
+
+    if (latestMessage?.kind === 'reply' && !latestMessage.sent && latestMessage.body?.trim()) {
+      const panel = create('section', '', 'inbox-copilot');
+      const output = create('div', '', 'inbox-copilot-output');
+      output.setAttribute('aria-live', 'polite');
+      const resultKey = draftKey;
+      function showSuggestion(suggestion) {
+        if (!panel.isConnected) return;
+        output.replaceChildren(create('p', suggestion.summary));
+        if (suggestion.evidence) output.append(create('blockquote', suggestion.evidence));
+        if (suggestion.nextAction) output.append(create('p', suggestion.nextAction));
+        if (suggestion.draft) {
+          const preview = create('details');
+          preview.append(create('summary', 'Preview suggested reply'), create('p', suggestion.draft));
+          output.append(preview, button('Use suggested reply', () => {
+            if (replyBox.value.trim() && !confirm('Replace the current reply with this suggestion?')) return;
+            replyBox.value = suggestion.draft;
+            inboxCopilotDrafts.set(draftKey, replyBox.value);
+            replyBox.focus();
+          }, true));
+        }
+        if (suggestion.intent === 'reconnect') {
+          const reminder = create('input');
+          reminder.type = 'date';
+          reminder.setAttribute('aria-label', 'Suggested follow-up date');
+          reminder.value = suggestion.reminderDate;
+          output.append(reminder, button('Set follow-up reminder', () => {
+            if (!reminder.value) return reminder.focus();
+            dueInput.value = reminder.value;
+            dueInput.onchange();
+          }, true));
+        }
+        if (suggestion.intent === 'opt_out') {
+          output.append(button('Confirm opt-out', () => {
+            statusSelect.value = 'unsubscribe';
+            statusSelect.onchange();
+            dueInput.value = '';
+            report(`Outreach stopped for ${lead.name}.`);
+          }, true));
+        }
+      }
+      function displayRequest(request) {
+        analyze.disabled = true;
+        output.replaceChildren(create('p', 'Reviewing the latest reply…', 'small'));
+        request.then(showSuggestion, error => {
+          output.replaceChildren(create('p', error.message, 'small'));
+        }).finally(() => { analyze.disabled = false; });
+      }
+      const analyze = button('Analyze latest reply', () => {
+        const userId = currentUser?.id;
+        const request = api('/api/inbox/copilot', {
+          id: replyConversation.id, mailbox: replyConversation.mailbox, messageId: latestMessage.id
+        }).then(suggestion => {
+          if (suggestion.draft && currentUser?.id === userId) {
+            recordInboxActivity(draftKey, { suggested: true });
+            localStorage.setItem(userSettingsKey(userId), JSON.stringify(settings));
+            syncWorkspaceToServer();
+            renderDashboard();
+          }
+          return suggestion;
+        });
+        inboxCopilotResults.set(resultKey, request);
+        if (inboxCopilotResults.size > 30) inboxCopilotResults.delete(inboxCopilotResults.keys().next().value);
+        request.catch(() => {
+          if (inboxCopilotResults.get(resultKey) === request) inboxCopilotResults.delete(resultKey);
+        });
+        displayRequest(request);
+      }, true);
+      panel.append(create('h3', 'Inbox Copilot'),
+        create('p', 'Gemini uses recent messages and lead context to suggest a reply.', 'small'), analyze, output);
+      replyForm.append(panel);
+      const cached = inboxCopilotResults.get(resultKey);
+      if (cached) displayRequest(cached);
+    }
+    replyForm.append(chipsRow);
+    if (attChips) replyForm.append(attChips);
+    replyForm.append(inputRow);
+
+    replyForm.onsubmit = async event => {
+      event.preventDefault();
+      const text = replyBox.value.trim();
+      if (!text) return;
+      const targetConv = unifiedMsgs.at(-1)?._conversation || conversation;
+      const targetThreadMsgs = messages.get(threadKey(targetConv)) || [];
+      const lastIncoming = targetThreadMsgs.findLast(m => m.kind === 'reply');
+      const replyTarget = lastIncoming || targetThreadMsgs.at(-1);
+      if (blocked(targetConv.to || activeGroup.email)) {
+        report('Outreach is stopped for this email address.', true);
+        return;
+      }
+      sendReplyBtn.disabled = true;
+      sendReplyBtn.textContent = 'Sending…';
+      try {
+        const usedCopilot = Boolean(inboxCopilotDrafts.get(draftKey));
+        await api('/api/send', {
+          to: targetConv.to || activeGroup.email,
+          subject: targetConv.subject,
+          body: text,
+          attachments: replyAtts.getAttachments(),
+          requestId: crypto.randomUUID(),
+          threadId: targetConv.id,
+          parentId: replyTarget?.id
+        });
+        if (latestMessage?.kind === 'reply' && Number(latestMessage.time) > 0) {
+          recordInboxActivity(draftKey, { responseMs: Math.max(0, Date.now() - Number(latestMessage.time)), used: usedCopilot });
+        }
+        inboxCopilotDrafts.delete(draftKey);
+        replyBox.value = '';
+        replyAtts.clear();
+        if (lead.due && lead.due <= new Date().toLocaleDateString('en-CA')) lead.due = '';
+        if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
+        persist();
+        await syncThread(lead, targetConv).catch(() => {});
+        renderInbox();
+        report(`Reply sent to ${lead.name}.`);
+      } catch (err) {
+        report(err.message, true);
+      } finally {
+        sendReplyBtn.disabled = false;
+        sendReplyBtn.replaceChildren(iconEl('send', 14), document.createTextNode('Send Reply'));
+      }
+    };
+
+    threadPane.append(threadHead, mobStrip, msgsWrap, replyForm);
+    requestAnimationFrame(() => { msgsWrap.scrollTop = msgsWrap.scrollHeight; });
+
+    // 3. RIGHT PANE: Lead Context & Quick Proposal Actions Drawer
+    contextPane.append(create('h3', 'Lead Context'));
+
+    const ctxBiz = create('div', '', 'inbox-ctx-biz');
+    const ctxBizCopy = create('div');
+    ctxBizCopy.append(
+      create('strong', lead.name),
+      create('small', [lead.industry, lead.city].filter(Boolean).join(' · ') || activeGroup.email)
+    );
+    ctxBiz.append(makeAvatar(lead), ctxBizCopy);
+    contextPane.append(ctxBiz);
+
+    const ctxPills = create('div', '', 'inbox-ctx-pills');
+    if (lead.website) {
+      const perfScore = getLeadPerformanceScore(lead);
+      ctxPills.append(create('span', `Audit ${perfScore}/100`, perfScore < 60 ? 'pill warn' : perfScore < 78 ? 'pill wait' : 'pill'));
+    } else {
+      ctxPills.append(create('span', 'No Website', 'pill warn'));
+    }
+    if (lead.searchRank) {
+      ctxPills.append(create('span', `Rank #${lead.searchRank}`, lead.searchRank >= 21 ? 'pill warn' : lead.searchRank >= 11 ? 'pill wait' : 'pill neutral'));
+    }
+    if (lead.platform && lead.platform !== 'Custom / Website') {
+      ctxPills.append(create('span', lead.platform, 'pill neutral'));
+    }
+    if (lead.auditReport?.ttfbMs > 800) {
+      ctxPills.append(create('span', `Slow ${lead.auditReport.ttfbMs}ms`, 'pill wait'));
+    }
+    contextPane.append(ctxPills);
+
+    const ctxLens = create('div', '', 'inbox-ctx-section');
+    ctxLens.append(create('strong', `Active Pitch Lens: ${activePersona.label}`));
+    const ctxUl = create('ul', '', 'inbox-ctx-list');
+    const lensPoints = (lead.aiBrief?.gaps?.length
+      ? lead.aiBrief.gaps.slice(0, 3)
+      : lead.auditReport?.findings?.length
+        ? filterAuditFindingsForPersona(lead.auditReport.findings, settings, getUserTierLevel()).primary.slice(0, 3).map(f => f.title)
+        : [
+            !lead.website ? 'No official website linked' : (lead.signals?.https === false ? 'Missing HTTPS security' : 'Website ready for audit'),
+            !hasLinkedSocials(lead) ? 'No social media profiles linked' : 'Social channels detected',
+            lead.searchRank >= 11 ? `Low search rank (#${lead.searchRank})` : 'Open Dossier to run full audit'
+          ]
+    );
+    for (const pt of lensPoints) {
+      ctxUl.append(create('li', String(pt).replace(/^\[[^\]]+\]\s*/, '').slice(0, 78)));
+    }
+    ctxLens.append(ctxUl);
+    contextPane.append(ctxLens);
+
+    const ctxActs = create('div', '', 'inbox-ctx-actions');
+    ctxActs.append(
+      button('Open Full Dossier', () => openBusinessPage(lead), true),
+      button('Open 4-Phase Solution Pack', () => {
+        if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
+          lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+        }
+        activeBusinessId = lead.id;
+        dossierTab = 'solution';
+        location.hash = '#business';
+        renderBusinessPage();
+      }, 'btn-soft'),
+      button(`Download Proposal (.html)${getUserTierLevel() < 4 ? ' [Agency+]' : ''}`, () => {
+        if (!requireTier(4, 'Downloadable HTML Client Solution Pack', 'Export a standalone, client-ready HTML turnaround proposal on Premium (Agency) and Diamond plans.')) return;
+        if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
+          lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+        }
+        const htmlDoc = buildSolutionPackHtml(lead.solutionPack, lead, settings);
+        const url = URL.createObjectURL(new Blob([htmlDoc], { type: 'text/html;charset=utf-8' }));
+        const a = create('a');
+        const slug = (lead.name || 'client').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        a.href = url;
+        a.download = `${slug}-solution-pack.html`;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        report(`Downloaded ${slug}-solution-pack.html.`);
+      }, true)
+    );
+    contextPane.append(ctxActs);
+  }
+
+  shell.append(listPane, threadPane, contextPane);
+  container.replaceChildren(top, shell);
+}
+
+function classify(lead, conversation) {
+  const select = create('select');
+  select.style.width = 'auto';
+  const options = { '': 'Status: Auto', ...statusNames };
+  for (const [value, label] of Object.entries(options)) select.add(new Option(label, value));
+  select.value = lead.classification || '';
+  select.onchange = () => {
+    lead.classification = select.value;
+    if (['unsubscribe', 'bounced'].includes(select.value)) {
+      lead.suppressed = [...new Set([...(lead.suppressed || []), norm(conversation.to || lead.email)])];
+      lead.due = '';
+      for (const enrollment of settings.sequences || []) {
+        if (enrollment.leadId === lead.id && enrollment.status === 'active') {
+          enrollment.status = select.value === 'bounced' ? 'bounced_stopped' : 'paused_outcome';
+        }
+      }
+    }
+    persist();
+  };
+  return select;
+}
+
+async function syncThread(lead, conversation) {
+  const key = threadKey(conversation);
+  const thread = await api('/api/thread', { id: conversation.id, mailbox: conversation.mailbox });
+  messages.set(key, thread);
+  const incoming = thread.filter(message => !message.sent);
+  const seen = new Set(conversation.seen || []);
+  const newBounce = incoming.some(m => m.kind === 'bounce' && !seen.has(m.id));
+  if (newBounce) {
+    lead.emailStatus = 'bounced';
+    if (lead.classification !== 'unsubscribe') lead.classification = 'bounced';
+    lead.suppressed = [...new Set([...(lead.suppressed || []), norm(conversation.to || lead.email)])];
+    lead.due = '';
+    if (Array.isArray(settings.sequences)) {
+      for (const enr of settings.sequences) {
+        if (enr.leadId === lead.id && enr.status === 'active') enr.status = 'bounced_stopped';
+      }
+    }
+  }
+  const newestReply = incoming.findLast(message => message.kind === 'reply' && !seen.has(message.id));
+  if (newestReply) {
+    if (!newBounce && lead.emailStatus !== 'bounced') lead.emailStatus = 'verified_active';
+    if (newestReply?.signatureMeta) {
+      if (newestReply.signatureMeta.roleTitle && !lead.roleTitle) lead.roleTitle = newestReply.signatureMeta.roleTitle;
+      if (newestReply.signatureMeta.businessPhone && !lead.phone) lead.phone = newestReply.signatureMeta.businessPhone;
+      if (newestReply.signatureMeta.jobChangeDetected) {
+        lead.jobChangeAlert = newestReply.signatureMeta.jobChangeSnippet || 'Contact changed jobs';
+      }
+    }
+    if (Array.isArray(settings.sequences)) {
+      for (const enr of settings.sequences) if (enr.leadId === lead.id && enr.status === 'active') enr.status = 'replied_paused';
+    }
+    lead.replied = true;
+    lead.due = '';
+    if (selectedInboxKey !== key || location.hash !== '#inbox') {
+      conversation.unread = true;
+    }
+    dismissedNotifs.delete('replied');
+    pushNotification({
+      icon: 'mail',
+      tone: '',
+      title: `New reply from ${lead.name}`,
+      sub: (newestReply?.body || conversation.subject || 'Open Inbox to view message').replace(/\s+/g, ' ').slice(0, 90),
+      targetHash: '#inbox',
+      inboxKey: norm(conversation.to || lead.email)
+    });
+    report(`New reply received from ${lead.name}! Open Inbox to read and follow up.`);
+  }
+  if (newBounce || newestReply) {
+    conversation.seen = incoming.map(message => message.id);
+    persist();
+  }
+  return thread;
+}
+
+async function refresh(manual = false) {
+  if (!account.mailbox || refreshing) return;
+  refreshing = true;
+  renderInbox();
+  let failed = 0;
+  try {
+    // Hydrate any registered outreach threads from server (including direct/test emails or other devices)
+    try {
+      const serverOutreach = await api('/api/outreach');
+      let hydratedNew = false;
+      if (Array.isArray(serverOutreach)) {
+        for (const item of serverOutreach) {
+          if (!item?.id || item.mailbox !== account.mailbox) continue;
+          const alreadyTracked = leads.some(l => (l.threads || []).some(t => t.id === item.id && t.mailbox === item.mailbox));
+          if (alreadyTracked) continue;
+          let targetLead = leads.find(l => (item.leadId && l.id === item.leadId) || (item.to && norm(l.email) === norm(item.to)));
+          if (!targetLead) {
+            targetLead = {
+              id: crypto.randomUUID(),
+              name: (item.to || 'Direct Contact').split('@')[0],
+              email: item.to || '',
+              folder: 'Direct Emails',
+              savedAt: Number(item.time) || Date.now(),
+              threads: []
+            };
+            leads.unshift(targetLead);
+          }
+          if (!targetLead.threads) targetLead.threads = [];
+          targetLead.threads.push({
+            id: item.id,
+            mailbox: item.mailbox,
+            subject: item.subject || '(No subject)',
+            time: Number(item.time) || Date.now(),
+            to: item.to || targetLead.email
+          });
+          hydratedNew = true;
+        }
+        if (hydratedNew) persist();
+      }
+    } catch {}
+
+    const list = outgoing().filter(item => item.conversation.mailbox === account.mailbox);
+    for (let index = 0; index < list.length; index += 4) {
+      const batch = await Promise.allSettled(list.slice(index, index + 4)
+        .map(({ lead, conversation }) => syncThread(lead, conversation)));
+      failed += batch.filter(result => result.status === 'rejected').length;
+    }
+    if (failed) report('Could not refresh ' + failed + ' conversation(s). Check Gmail or reconnect.', true);
+    else if (manual) report(list.length ? 'Inbox is up to date.' : 'There are no outreach conversations to refresh.');
+  } finally {
+    refreshing = false;
+    renderInbox();
+  }
+}
+
+/* ---------------- PROFILE & USAGE (Figma Profile & Plan Comparison) ---------------- */
+function renderProfile() {
+  const container = $('#profile-content');
+  if (!container) return;
+
+  const tierList = TIER_CATALOG;
+  const activeTier = getActiveTier();
+  const usage = currentUser?.usage || {
+    tier: activeTier.key,
+    label: activeTier.label,
+    dailySearchLimit: activeTier.dailySearchLimit,
+    dailyResultLimit: activeTier.dailyResultLimit,
+    dailyEmailLimit: activeTier.dailyEmailLimit,
+    searchesToday: 0,
+    resultsToday: 0,
+    emailsToday: 0,
+    usageDate: new Date().toISOString().slice(0, 10)
+  };
+  const withEmailCount = leads.filter(l => l.email).length;
+  const contactedCount = leads.filter(l => (l.threads?.length || 0) > 0).length;
+  const totalEmailsSent = leads.reduce((sum, l) => sum + (l.threads?.length || 0), 0);
+  const repliedCount = leads.filter(l => l.replied || l.classification === 'interested').length;
+  const responseRate = contactedCount ? Math.round((repliedCount / contactedCount) * 100) : 0;
+  const shopifyCount = leads.filter(l => l.platform === 'Shopify').length;
+  const aiBriefCount = leads.filter(l => l.aiBrief).length;
+  const cityCounts = new Map();
+  for (const l of leads) {
+    if (l.city) cityCounts.set(l.city, (cityCounts.get(l.city) || 0) + 1);
+  }
+  const topCities = [...cityCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c]) => c).join(', ') || 'None yet';
+  const memberSince = currentUser?.createdAt
+    ? new Date(currentUser.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+    : 'Active Member';
+  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+  const now = new Date();
+  const nextMidnightUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  const minsLeft = Math.max(1, Math.round((nextMidnightUtc - Date.now()) / 60000));
+  const resetCountdown = `${Math.floor(minsLeft / 60)}h ${minsLeft % 60}m left`;
+
+  // 1. Modern Emerald Hero Banner (with Editable Profile Picture Upload)
+  const hero = create('section', '', 'profile-hero');
+  const heroLeft = create('div', '', 'profile-hero-left');
+  const avatarBtn = create('button', '', 'profile-avatar-btn');
+  avatarBtn.type = 'button';
+  avatarBtn.title = 'Click to upload or change your profile picture';
+  avatarBtn.setAttribute('aria-label', 'Upload profile picture');
+  if (settings.avatarUrl) {
+    const img = create('img');
+    img.src = settings.avatarUrl;
+    img.alt = currentUser?.name || 'Profile photo';
+    avatarBtn.append(img);
+  } else {
+    avatarBtn.append(document.createTextNode(getInitials(currentUser?.name || currentUser?.email || 'U')));
+  }
+  const camBadge = create('span', '', 'profile-avatar-cam');
+  camBadge.append(iconEl('camera', 11), document.createTextNode('Edit'));
+  avatarBtn.append(camBadge);
+  avatarBtn.onclick = triggerProfilePhotoUpload;
+  const heroText = create('div');
+  const heroPills = create('div', '', 'profile-hero-pills');
+  const tierGlass = create('span', '', 'hero-glass-pill emerald');
+  tierGlass.append(planBadgeEl(activeTier.key, 24), document.createTextNode(`${activeTier.displayLabel} Plan`));
+  const memberGlass = create('span', `Joined ${memberSince}`, 'hero-glass-pill');
+  const idGlass = create('button', '', 'hero-glass-pill');
+  idGlass.type = 'button';
+  idGlass.style.cursor = 'pointer';
+  const shortId = String(currentUser?.id || 'local').slice(0, 8);
+  idGlass.append(iconEl('copy', 12), document.createTextNode(`ID: ${shortId}`));
+  idGlass.onclick = async () => {
+    try { await navigator.clipboard.writeText(currentUser?.id || ''); report('Copied Workspace ID to clipboard.'); } catch {}
+  };
+  heroPills.append(tierGlass, memberGlass, idGlass);
+  heroText.append(
+    create('h1', currentUser?.name || settings.senderName || 'Job Hunta User'),
+    create('p', currentUser?.email || 'Personal Workspace', 'profile-hero-email'),
+    heroPills
+  );
+  heroLeft.append(avatarBtn, heroText);
+
+  const heroActs = create('div', '', 'actions profile-hero-actions');
+  if (currentUser?.isAdmin) {
+    heroActs.append(
+      btnWithIcon('shieldCheck', 'Open Admin cPanel', () => { location.assign('/admin'); }, 'hero-btn-white')
+    );
+  }
+  heroActs.append(
+    btnWithIcon('camera', settings.avatarUrl ? 'Change Photo' : 'Upload Photo', triggerProfilePhotoUpload, 'hero-btn-ghost'),
+    ...(settings.avatarUrl ? [button('Remove Photo', () => {
+      settings.avatarUrl = '';
+      persist();
+      report('Removed profile picture.');
+    }, 'hero-btn-ghost')] : []),
+    btnWithIcon('settings', 'Edit Profile', () => { settingsTab = 'outreach'; location.hash = '#settings'; }, 'hero-btn-ghost'),
+    btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; }, currentUser?.isAdmin ? 'hero-btn-ghost' : 'hero-btn-white')
+  );
+  hero.append(heroLeft, heroActs);
+
+  // 2. 4-Card Live Usage & Workspace KPI Strip
+  const kpiGrid = create('div', '', 'kpi-grid');
+  const makeProfileKpi = (icoName, value, label, sub, handler, amber = false) => {
+    const card = create('article', '', 'surface kpi-card');
+    const ico = create('div', '', 'kpi-ico' + (amber ? ' amber' : ''));
+    ico.append(iconEl(icoName, 24));
+    const foot = create('div', '', 'kpi-foot-row');
+    foot.append(create('small', label), create('span', sub, 'kpi-trend'));
+    card.append(ico, create('strong', String(value)), foot);
+    if (handler) card.onclick = handler;
+    return card;
+  };
+  const searchRemain = activeTier.dailySearchLimit == null ? 'Unlimited' : `${Math.max(0, activeTier.dailySearchLimit - (usage.searchesToday || 0))} left`;
+  const emailRemain = activeTier.dailyEmailLimit == null ? 'Unlimited' : `${Math.max(0, activeTier.dailyEmailLimit - (usage.emailsToday || 0))} left`;
+  kpiGrid.append(
+    makeProfileKpi('search', usage.searchesToday || 0, 'Searches Today', searchRemain, () => { location.hash = '#discover'; }),
+    makeProfileKpi('mail', usage.emailsToday || 0, 'Emails Sent Today', emailRemain, () => { location.hash = '#broadcast'; }),
+    makeProfileKpi('users', leads.length, 'Saved Leads', `${withEmailCount} with email`, () => { location.hash = '#leads'; }),
+    makeProfileKpi('refresh', '00:00 UTC', 'Daily Quota Reset', resetCountdown, null, true)
+  );
+
+  // 3. Detailed Profile Info Cards Row (3 Rich Information Cards)
+  const infoGrid = create('div', '', 'profile-info-grid');
+  const makeInfoCard = (icoName, tone, title, subtitle, rows, footerBtn = null) => {
+    const card = create('article', '', 'surface card-pad');
+    const head = create('div', '', 'setting-card-head');
+    const titleWrap = create('div', '', 'setting-card-title');
+    const ico = create('div', '', `setting-ico ${tone}`); ico.append(iconEl(icoName, 18));
+    const txt = create('div'); txt.append(create('h2', title), create('p', subtitle));
+    titleWrap.append(ico, txt);
+    head.append(titleWrap);
+    card.append(head);
+    const list = create('div', '', 'info-kv-list');
+    for (const [k, v] of rows) {
+      const r = create('div', '', 'info-kv-row');
+      r.append(create('span', k), create('strong', String(v || '—')));
+      list.append(r);
+    }
+    card.append(list);
+    if (footerBtn) card.append(footerBtn);
+    return card;
+  };
+
+  const personalInfoCard = makeInfoCard(
+    'user', '', 'Personal & Account Info', 'Your Job Hunta identity & workspace details',
+    [
+      ['Full Name', currentUser?.name || settings.senderName || 'Not set'],
+      ['Email Address', currentUser?.email || '—'],
+      ['Workspace ID', shortId + '…'],
+      ['Subscription Tier', `${activeTier.label} Tier`],
+      ['Member Since', memberSince],
+      ['Local Timezone', localTz]
+    ],
+    btnWithIcon('copy', 'Copy Full Workspace ID', async () => {
+      try { await navigator.clipboard.writeText(currentUser?.id || ''); report('Copied Workspace ID to clipboard.'); } catch {}
+    }, 'btn-soft', 14)
+  );
+
+  const outreachInfoCard = makeInfoCard(
+    'send', 'blue', 'Outreach & Sender Profile', 'Identity used in templates & AI pitches',
+    [
+      ['Sender Name', settings.senderName || currentUser?.name || 'Not set'],
+      ['Core Service / Offer', settings.senderService || 'Not configured yet'],
+      ['Connected Gmail', account.mailbox || 'Not connected'],
+      ['Follow-up Cadence', settings.defaultFollowUpDays ? `Every ${settings.defaultFollowUpDays} days` : 'Off'],
+      ['Email Templates', `${settings.templates.length} template(s) ready`],
+      ['Daily Email Limit', activeTier.emails]
+    ],
+    btnWithIcon('settings', 'Edit Sender Identity', () => { settingsTab = 'outreach'; location.hash = '#settings'; }, 'btn-soft', 14)
+  );
+
+  const pipelineInfoCard = makeInfoCard(
+    'barChart', 'amber', 'Pipeline & Performance', 'All-time discovery & outreach metrics',
+    [
+      ['Total Emails Sent', `${totalEmailsSent} message(s)`],
+      ['Contacted Leads', `${contactedCount} business(es)`],
+      ['Warm Replies', `${repliedCount} (${responseRate}% rate)`],
+      ['Shopify Stores Found', `${shopifyCount} store(s)`],
+      ['AI Lead Briefs', `${aiBriefCount} generated`],
+      ['Top Target Cities', topCities]
+    ],
+    btnWithIcon('bookmark', 'View Saved Leads', () => { location.hash = '#leads'; }, 'btn-soft', 14)
+  );
+
+  infoGrid.append(personalInfoCard, outreachInfoCard, pipelineInfoCard);
+
+  // 4. 2-Column Split: Daily Usage Meters + Security & Integrations Card
+  const midGrid = create('div', '', 'profile-mid-grid');
+
+  const usageCard = create('article', '', 'surface card-pad');
+  const uHead = create('div', '', 'setting-card-head');
+  const uTitleWrap = create('div', '', 'setting-card-title');
+  const uIco = create('div', '', 'setting-ico'); uIco.append(iconEl('barChart', 19));
+  const uTitleTxt = create('div');
+  uTitleTxt.append(create('h2', 'Daily Quota & Activity'), create('p', `Live usage tracking for ${usage.usageDate || 'today'}`));
+  uTitleWrap.append(uIco, uTitleTxt);
+  uHead.append(uTitleWrap, create('span', activeTier.label, 'pill'));
+  usageCard.append(uHead);
+
+  const addMeter = (title, used, limit, suffix = '') => {
+    const wrap = create('div');
+    const isUnlimited = limit === null || limit === undefined;
+    const pct = isUnlimited ? 100 : Math.min(100, Math.round((used / Math.max(1, limit)) * 100));
+    const labelText = isUnlimited ? `${used} / Unlimited` : `${used} / ${limit}${suffix ? ' ' + suffix : ''} (${pct}%)`;
+    const rowTop = create('div', '', 'stat-row');
+    rowTop.style.border = '0'; rowTop.style.padding = '0';
+    rowTop.append(create('span', title), create('strong', labelText));
+    const meter = create('div', '', 'meter');
+    const fill = create('div', '', 'meter-fill');
+    fill.style.width = `${isUnlimited ? 100 : Math.max(pct, used > 0 ? 4 : 0)}%`;
+    if (!isUnlimited && pct >= 100) fill.style.background = '#b91c1c';
+    else if (!isUnlimited && pct >= 80) fill.style.background = '#d97706';
+    meter.append(fill);
+    wrap.append(rowTop, meter);
+    return wrap;
+  };
+  usageCard.append(
+    addMeter('Business Searches Used Today', usage.searchesToday || 0, activeTier.dailySearchLimit),
+    addMeter('Leads Discovered Today', usage.resultsToday || 0, activeTier.dailyResultLimit, 'leads'),
+    addMeter('Outreach Emails Sent Today', usage.emailsToday || 0, activeTier.dailyEmailLimit),
+    addMeter('Verified Email Coverage', withEmailCount, Math.max(1, leads.length), 'leads'),
+    addMeter('AI Brief Enrichment Coverage', aiBriefCount, Math.max(1, leads.length), 'leads')
+  );
+  const usageFoot = create('div', '', 'actions profile-usage-acts');
+  usageFoot.append(
+    btnWithIcon('search', 'New Search', () => { location.hash = '#discover'; }, 'btn-soft'),
+    btnWithIcon('send', 'Open Broadcast', () => { location.hash = '#broadcast'; }, true)
+  );
+  usageCard.append(usageFoot);
+
+  const detailsCard = create('article', '', 'surface card-pad');
+  const dHead = create('div', '', 'setting-card-head');
+  const dTitleWrap = create('div', '', 'setting-card-title');
+  const dIco = create('div', '', 'setting-ico slate'); dIco.append(iconEl('lock', 19));
+  const dTitleTxt = create('div');
+  dTitleTxt.append(create('h2', 'Security, Sync & Data'), create('p', 'Workspace protection, cloud sync, and session controls'));
+  dTitleWrap.append(dIco, dTitleTxt);
+  dHead.append(dTitleWrap);
+  detailsCard.append(dHead);
+
+  const addDetailRow = (title, sub, actionNode) => {
+    const r = create('div', '', 'setting-row');
+    const c = create('div', '', 'setting-row-copy');
+    c.append(create('strong', title), create('small', sub));
+    r.append(c, actionNode);
+    detailsCard.append(r);
+  };
+  const secBadge = create('span', '', 'pill');
+  secBadge.append(iconEl('check', 12), document.createTextNode('Encrypted'));
+  addDetailRow('Account Security', 'Salted scrypt password hash · HttpOnly AES-256 cookie', secBadge);
+  const sbBadge = create('span', '', account.supabase?.connected ? 'pill' : 'pill wait');
+  sbBadge.append(create('i', '', 'status-dot'), document.createTextNode(account.supabase?.connected ? 'Synced' : 'Local'));
+  addDetailRow('Supabase Cloud Sync', 'Isolated per-user Postgres workspace', sbBadge);
+  addDetailRow(
+    'Export Workspace Data',
+    `Download all ${leads.length} saved lead(s) as a CSV backup`,
+    btnWithIcon('fileText', 'Export CSV', exportLeads, 'btn-soft', 14)
+  );
+  addDetailRow(
+    'Active Session',
+    'Sign out of your Job Hunta account on this device',
+    btnWithIcon('logOut', 'Log Out', async () => {
+      try { await api('/api/auth/logout', {}); } catch {}
+      showAuthScreen();
+    }, 'danger')
+  );
+
+  midGrid.append(usageCard, detailsCard);
+
+  // 5. Full-Width 5-Tier Modern Plan Comparison Cards
+  const plansSection = create('section', '', 'surface card-pad');
+  const pHead = create('div', '', 'heading');
+  pHead.style.margin = '0';
+  const pHeadCopy = create('div');
+  pHeadCopy.append(
+    create('h2', 'Subscription Tiers, Doubled Daily Quotas & Feature Unlocks'),
+    create('p', 'Compare daily search, lead discovery, outreach email allowances, and unlocked diagnostic tools across all 5 plans.', 'small')
+  );
+  pHead.append(pHeadCopy, create('span', `Current: ${activeTier.displayLabel} (${activeTier.price})`, 'pill'));
+
+  const promoBar = create('div', '', 'promo-redeem-bar');
+  const promoCopy = create('div');
+  promoCopy.append(
+    create('strong', 'Have a Promo or VIP Trial Code?'),
+    create('div', 'Redeem partner or trial codes (e.g. LAUNCH7) to unlock upgraded quotas immediately.', 'small')
+  );
+  const promoForm = create('form', '', 'promo-redeem-form');
+  const promoInput = create('input');
+  promoInput.placeholder = 'Enter code…';
+  promoInput.maxLength = 24;
+  const promoBtn = btnWithIcon('sparkles', 'Redeem Code', null, 'btn-soft', 14);
+  promoBtn.type = 'submit';
+  promoForm.append(promoInput, promoBtn);
+  promoForm.onsubmit = async e => {
+    e.preventDefault();
+    const code = promoInput.value.trim();
+    if (!code) return;
+    promoBtn.disabled = true;
+    try {
+      const res = await api('/api/billing/redeem', { code });
+      if (res.user) {
+        currentUser = res.user;
+        account.user = res.user;
+        updateHeaderBadges();
+        renderDiscoverMetaBar();
+        renderProfile();
+      }
+      report(`Promo code ${code.toUpperCase()} redeemed! Your workspace is now on ${getActiveTier().displayLabel}.`);
+    } catch (err) {
+      report(err.message, true);
+    } finally {
+      promoBtn.disabled = false;
+    }
+  };
+  promoBar.append(promoCopy, promoForm);
+
+  const cardsGrid = create('div', '', 'plan-cards-grid');
+  for (const t of getDynamicTierList()) {
+    const isCurrent = t.key === activeTier.key;
+    const tc = create('article', '', 'tier-card' + (isCurrent ? ' active' : ''));
+    if (isCurrent) tc.append(create('span', 'Current Plan', 'tier-card-badge'));
+
+    const medalRow = create('div', '', 'tier-card-medal-row');
+    const titleBlock = create('div');
+    const h3 = create('h3', t.displayLabel);
+    const priceTag = create('small', t.price, 'small');
+    priceTag.style.fontWeight = '700';
+    priceTag.style.color = 'var(--green)';
+    titleBlock.append(h3, priceTag);
+    medalRow.append(planBadgeEl(t.key, 48), titleBlock);
+    tc.append(medalRow, create('p', t.tagline, 'tier-tagline'));
+
+    const statBox = create('div', '', 'tier-stat-box');
+    const sRow = create('div', '', 'tier-stat-line');
+    sRow.append(create('span', 'Searches / day'), create('strong', t.searches));
+    const lRow = create('div', '', 'tier-stat-line');
+    lRow.append(create('span', 'Leads / day'), create('strong', t.leads));
+    const eRow = create('div', '', 'tier-stat-line');
+    eRow.append(create('span', 'Emails / day'), create('strong', t.emails));
+    statBox.append(sRow, lRow, eRow);
+
+    const feats = create('ul', '', 'tier-features');
+    (t.features || []).forEach(f => {
+      const li = create('li');
+      li.append(iconEl('check', 14), document.createTextNode(f));
+      feats.append(li);
+    });
+
+    const ctaWrap = create('div', '', 'tier-card-cta');
+    const checkoutHref = buildCheckoutHref(t.key);
+    if (isCurrent) {
+      const curBtn = button('Active Plan', null, 'btn-soft');
+      curBtn.disabled = true;
+      ctaWrap.append(curBtn);
+    } else if (t.level > activeTier.level) {
+      if (checkoutHref) {
+        ctaWrap.append(btnWithIcon('crown', `Upgrade to ${t.label} →`, () => window.open(checkoutHref, '_blank', 'noopener')));
+      } else {
+        ctaWrap.append(btnWithIcon('crown', `Upgrade to ${t.label}`, () => showUpgradeModal(t, `${t.displayLabel} Plan`, `Upgrade to ${t.displayLabel} (${t.price}) or enter a promo code above.`)));
+      }
+    }
+
+    tc.append(statBox, feats, ctaWrap);
+    cardsGrid.append(tc);
+  }
+  plansSection.append(pHead, promoBar, cardsGrid);
+
+  const personaSection = buildPersonaAndAddedToolsCard(() => renderProfile());
+  container.replaceChildren(hero, kpiGrid, personaSection, infoGrid, midGrid, plansSection);
+}
+
+/* ---------------- SETTINGS (Modern SaaS Categorized Settings, Auto-Saving) ---------------- */
+function renderSettings() {
+  const container = $('#settings-content');
+  if (!container) return;
+
+  const autoSaveBadge = create('span', '', 'pill');
+  autoSaveBadge.append(iconEl('check', 13), document.createTextNode('Auto-saves on change'));
+
+  const topHeader = create('div', '', 'heading section-title');
+  const titleWrap = create('div');
+  titleWrap.append(
+    create('h1', 'Settings'),
+    create('p', 'Manage your integrations, sender identity, outreach automation, and workspace data.')
+  );
+  const topActs = create('div', '', 'actions');
+  topActs.append(
+    autoSaveBadge,
+    btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; }, 'btn-soft')
+  );
+  topHeader.append(titleWrap, topActs);
+
+  const shell = create('div', '', 'settings-shell');
+
+  // Left vertical category nav on desktop; horizontally scrollable with ‹ / › arrows on tablet/mobile
+  const navShell = create('div', '', 'settings-nav-shell');
+  const navLeftBtn = create('button', '', 'tabs-scroll-btn');
+  navLeftBtn.type = 'button';
+  navLeftBtn.setAttribute('aria-label', 'Scroll settings tabs left');
+  navLeftBtn.append(iconEl('chevronLeft', 15));
+
+  const nav = create('nav', '', 'settings-nav');
+  nav.setAttribute('aria-label', 'Settings sections');
+  const sections = [
+    ['integrations', 'mail', 'Integrations'],
+    ['outreach', 'sparkles', 'Sender & Outreach'],
+    ['research', 'search', 'Research & Queue'],
+    ['data', 'database', 'Data & Workspace'],
+    ['account', 'user', 'Account & Plan']
+  ];
+  let activeSettingsTabEl = null;
+  for (const [key, ico, lbl] of sections) {
+    const b = create('button', '', 'settings-nav-btn' + (settingsTab === key ? ' active' : ''));
+    b.type = 'button';
+    b.append(iconEl(ico, 17), document.createTextNode(lbl));
+    b.onclick = () => { settingsTab = key; renderSettings(); };
+    if (settingsTab === key) activeSettingsTabEl = b;
+    nav.append(b);
+  }
+
+  const navRightBtn = create('button', '', 'tabs-scroll-btn');
+  navRightBtn.type = 'button';
+  navRightBtn.setAttribute('aria-label', 'Scroll settings tabs right');
+  navRightBtn.append(iconEl('chevronRight', 15));
+
+  navLeftBtn.onclick = () => { nav.scrollBy({ left: -160, behavior: 'smooth' }); };
+  navRightBtn.onclick = () => { nav.scrollBy({ left: 160, behavior: 'smooth' }); };
+  navShell.append(navLeftBtn, nav, navRightBtn);
+  requestAnimationFrame(() => {
+    if (activeSettingsTabEl && window.innerWidth <= 1040) {
+      activeSettingsTabEl.scrollIntoView({ behavior: 'instant', inline: 'center', block: 'nearest' });
+    }
+  });
+
+  const panel = create('div', '', 'settings-panel');
+
+  const cardHead = (icoName, icoTone, title, subtitle, rightBadge = null) => {
+    const h = create('div', '', 'setting-card-head');
+    const left = create('div', '', 'setting-card-title');
+    const ico = create('div', '', `setting-ico ${icoTone}`);
+    ico.append(iconEl(icoName, 19));
+    const txt = create('div');
+    txt.append(create('h2', title), create('p', subtitle));
+    left.append(ico, txt);
+    h.append(left);
+    if (rightBadge) h.append(rightBadge);
+    return h;
+  };
+
+  const actionRow = (title, desc, ...btns) => {
+    const row = create('div', '', 'setting-row');
+    const copy = create('div', '', 'setting-row-copy');
+    copy.append(create('strong', title), create('small', desc));
+    const acts = create('div', '', 'actions');
+    acts.append(...btns);
+    row.append(copy, acts);
+    return row;
+  };
+
+  const flashSaved = () => {
+    autoSaveBadge.replaceChildren(iconEl('check', 13), document.createTextNode('Saved just now'));
+    setTimeout(() => {
+      autoSaveBadge.replaceChildren(iconEl('check', 13), document.createTextNode('Auto-saves on change'));
+    }, 2000);
+  };
+
+  const autoSaveSettings = () => {
+    if (currentUser?.id) {
+      localStorage.setItem(userSettingsKey(currentUser.id), JSON.stringify(settings));
+      syncWorkspaceToServer();
+    }
+    renderDashboard();
+    flashSaved();
+  };
+
+  if (settingsTab === 'integrations') {
+    // 1. Gmail OAuth Integration
+    const gmailCard = create('article', '', 'surface card-pad');
+    const gPill = create('span', '', account.mailbox ? 'pill' : 'pill wait');
+    gPill.append(create('i', '', 'status-dot'), document.createTextNode(account.mailbox ? 'Connected' : 'Not Connected'));
+    gmailCard.append(cardHead('mail', '', 'Gmail Integration', 'Send 1-to-1 outreach emails and track replies directly from Job Hunta.', gPill));
+
+    const expectedUri = account.redirectUri || (location.origin + '/oauth/callback');
+    if (account.mailbox) {
+      gmailCard.append(
+        kvItem('Connected Mailbox', account.mailbox),
+        actionRow(
+          'Inbox Sync & Test Email',
+          'Send yourself a test email to verify Gmail delivery, refresh threads, or disconnect.',
+          btnWithIcon('send', 'Send Test Email', () => composeDirectEmail({
+            defaultTo: account.mailbox || currentUser?.email || '',
+            defaultSubject: 'Test email from Job Hunta',
+            defaultBody: `Hi ${currentUser?.name || 'there'},\n\nThis is a test email sent from your Job Hunta outreach workspace to confirm Gmail delivery is working.\n\nBest regards,\n${settings.senderName || currentUser?.name || 'Job Hunta'}`
+          }), 'btn-soft'),
+          btnWithIcon('refresh', 'Sync Inbox', () => { location.hash = '#inbox'; refresh(true); }, true),
+          button('Disconnect Gmail', async () => {
+            try { await api('/api/disconnect', {}); account.mailbox = null; messages.clear(); renderAccount(); report('Disconnected Gmail.'); }
+            catch (e) { report(e.message, true); }
+          }, 'danger')
+        )
+      );
+    } else {
+      const connectBtn = btnWithIcon('mail', 'Connect Gmail', async event => {
+        const btn = event.currentTarget;
+        btn.disabled = true; btn.textContent = 'Redirecting…';
+        try { location.assign((await api('/api/connect', {})).url); }
+        catch (e) { btn.disabled = false; btn.replaceChildren(iconEl('mail', 15), document.createTextNode('Connect Gmail')); report(e.message, true); }
+      });
+      const copyUriBtn = btnWithIcon('copy', 'Copy Redirect URI', async e => {
+        const copyBtn = e.currentTarget;
+        try { await navigator.clipboard.writeText(expectedUri); if (copyBtn) copyBtn.textContent = 'Copied!'; } catch {}
+      }, 'btn-soft');
+      gmailCard.append(
+        kvItem('OAuth Client ID', account.clientId || 'Configure GOOGLE_CLIENT_ID in .env'),
+        kvItem('Authorized Redirect URI', expectedUri),
+        actionRow('Authorize Gmail Access', 'Connect your Google account to unlock 1-to-1 sending and Broadcast campaigns.', connectBtn, copyUriBtn)
+      );
+    }
+
+    // 2. Supabase Cloud Sync
+    const sbCard = create('article', '', 'surface card-pad');
+    const sbPill = create('span', '', account.supabase?.connected ? 'pill' : 'pill wait');
+    sbPill.append(create('i', '', 'status-dot'), document.createTextNode(account.supabase?.connected ? 'Cloud Synced' : 'Local Mode'));
+    sbCard.append(
+      cardHead('database', 'blue', 'Supabase Cloud Sync', 'Per-user isolated Postgres storage for leads, AI briefs, templates, and quotas.', sbPill),
+      actionRow(
+        `${leads.length} Leads · ${settings.templates.length} Templates`,
+        account.supabase?.connected
+          ? 'Everything syncs automatically to your isolated Supabase workspace.'
+          : (account.supabase?.error || 'Add SUPABASE_URL and SUPABASE_ANON_KEY to enable cloud sync.'),
+        btnWithIcon('refresh', 'Sync Now', async e => {
+          const b = e.currentTarget; b.disabled = true; b.textContent = 'Syncing…';
+          try {
+            await api('/api/workspace', { userId: currentUser.id, leads, settings });
+            report('Workspace synced with Supabase.');
+          } catch (err) { report(err.message, true); }
+          finally { b.disabled = false; b.replaceChildren(iconEl('refresh', 15), document.createTextNode('Sync Now')); }
+        }, 'btn-soft')
+      )
+    );
+
+    // 3. Website Visitor Tracking Pixel (/pixel.js)
+    const pixelCard = create('article', '', 'surface card-pad stack');
+    const visitors = Array.isArray(settings.visitorFeed) ? settings.visitorFeed : [];
+    pixelCard.append(cardHead(
+      'eye',
+      'amber',
+      'Website Visitor Tracking Pixel',
+      'Identify companies and outreach prospects visiting your agency or portfolio website in real time.',
+      create('span', `${visitors.length} tracked visit(s)`, 'pill')
+    ));
+    const pixelSnippet = `<script src="${location.origin}/pixel.js" data-ws="${currentUser?.id || 'default'}" async></script>`;
+    const codeEl = create('div', pixelSnippet, 'pixel-code-box');
+    pixelCard.append(
+      codeEl,
+      actionRow(
+        'Install on Your Website (<head>)',
+        'Automatically reveals corporate visitor networks and exact outreach prospects who click your audit/portfolio links (?jh_lid=<leadId>).',
+        btnWithIcon('copy', 'Copy Pixel Snippet', async () => {
+          try { await navigator.clipboard.writeText(pixelSnippet); report('Copied Website Visitor Pixel snippet!'); } catch {}
+        }, 'btn-soft')
+      )
+    );
+    if (visitors.length) {
+      const vList = create('div', '', 'stack');
+      for (const v of visitors.slice(0, 8)) {
+        vList.append(actionRow(
+          `${v.companyName}${v.location ? ` (${v.location})` : ''} · ${v.matchKind}`,
+          `Viewed ${v.pageUrl || '/'} · ${new Date(v.time).toLocaleString()}`,
+          button('Add / View Lead', () => {
+            const existing = v.leadId ? leads.find(l => l.id === v.leadId) : leads.find(l => l.name === v.companyName);
+            if (existing) { openBusinessPage(existing); return; }
+            const created = {
+              id: crypto.randomUUID(),
+              savedAt: Date.now(),
+              folder: 'Website Visitors',
+              name: v.companyName,
+              industry: 'Website Visitor',
+              city: v.location || 'Online',
+              website: v.companyDomain ? `https://${v.companyDomain}` : '',
+              visitorHits: [{ pageUrl: v.pageUrl, time: v.time }],
+              threads: []
+            };
+            leads.unshift(created);
+            persist();
+            openBusinessPage(created);
+          }, 'btn-soft')
+        ));
+      }
+      pixelCard.append(vList);
+    }
+
+    // 4. Optional Twilio Cold-Call Click-to-Dial Bridge
+    const twCfg = settings.twilioConfig || { accountSid: '', authToken: '', fromNumber: '', agentPhone: '' };
+    const twilioCard = create('article', '', 'surface card-pad stack');
+    twilioCard.append(cardHead(
+      'phone',
+      '',
+      'Cold Calling & Optional Twilio Dialer Bridge',
+      '1-Click Device/Softphone dialing works out-of-the-box with zero setup. Optionally add Twilio credentials below for local caller-ID bridge dialing.',
+      create('span', twCfg.accountSid ? 'Twilio Configured' : 'Device Dial Active', 'pill neutral')
+    ));
+    const twGrid = create('div', '', 'grid-2');
+    const twSid = field('Twilio Account SID', 'twSid', twCfg.accountSid || '', { placeholder: 'ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' });
+    const twTok = field('Twilio Auth Token', 'twTok', twCfg.authToken || '', { type: 'password', placeholder: '••••••••••••••••' });
+    const twFrom = field('Twilio Local Caller ID Number', 'twFrom', twCfg.fromNumber || '', { placeholder: '+14155550100' });
+    const twAgent = field('Your Phone Number (Rings You First)', 'twAgent', twCfg.agentPhone || '', { placeholder: '+2348000000000 or +1...' });
+    const syncTwilio = () => {
+      settings.twilioConfig = {
+        accountSid: twSid.lastChild.value.trim(),
+        authToken: twTok.lastChild.value.trim(),
+        fromNumber: twFrom.lastChild.value.trim(),
+        agentPhone: twAgent.lastChild.value.trim()
+      };
+      autoSaveSettings();
+    };
+    for (const f of [twSid, twTok, twFrom, twAgent]) f.lastChild.onchange = syncTwilio;
+    twGrid.append(twSid, twTok, twFrom, twAgent);
+    twilioCard.append(twGrid);
+
+    panel.append(gmailCard, sbCard, pixelCard, twilioCard);
+  } else if (settingsTab === 'outreach') {
+    // 1. Sender Identity Card
+    const idCard = create('article', '', 'surface card-pad');
+    idCard.append(cardHead('user', '', 'Sender Identity', 'Used automatically in {{your_name}}, {{your_service}}, and AI pitch generation.'));
+
+    const fieldsGrid = create('div', '', 'grid-2');
+    const sName = field('Your Display Name', 'senderName', settings.senderName, { placeholder: 'e.g. Ayoola Adebisi' });
+    const sService = field('Your Service / Offer', 'senderService', settings.senderService, { placeholder: 'e.g. Shopify CRO, web design & local SEO' });
+    fieldsGrid.append(sName, sService);
+
+    const sigBox = create('div', '', 'sig-preview');
+    const updateSig = () => {
+      const nm = settings.senderName || currentUser?.name || 'Your Name';
+      const srv = settings.senderService || 'your core service offer';
+      sigBox.replaceChildren(
+        create('small', 'Live Outreach Preview'),
+        document.createTextNode(`“Hi team, I’m ${nm}. I help businesses with ${srv} and put together a quick idea for your website.”`)
+      );
+    };
+    updateSig();
+
+    sName.lastChild.oninput = () => { settings.senderName = sName.lastChild.value.trim(); updateSig(); };
+    sService.lastChild.oninput = () => { settings.senderService = sService.lastChild.value.trim(); updateSig(); };
+    sName.lastChild.onchange = autoSaveSettings;
+    sService.lastChild.onchange = autoSaveSettings;
+
+    idCard.append(
+      actionRow(
+        'Profile Picture',
+        settings.avatarUrl ? 'Custom profile photo is active across your workspace.' : 'Upload a headshot or brand logo for your Job Hunta profile.',
+        btnWithIcon('camera', settings.avatarUrl ? 'Change Photo' : 'Upload Photo', triggerProfilePhotoUpload, 'btn-soft', 14),
+        ...(settings.avatarUrl ? [button('Remove', () => {
+          settings.avatarUrl = '';
+          autoSaveSettings();
+          renderSettings();
+          updateHeaderBadges();
+          report('Removed profile picture.');
+        }, 'danger')] : [])
+      ),
+      fieldsGrid,
+      sigBox
+    );
+
+    // 2. Outreach Automation & Follow-up Cadence
+    const autoCard = create('article', '', 'surface card-pad');
+    autoCard.append(cardHead('sparkles', 'amber', 'Outreach Automation', 'Configure default follow-up reminders and access your email template cards.'));
+
+    const presetWrap = create('div', '', 'preset-pills');
+    const presets = [
+      [0, 'Off'],
+      [2, '2 days'],
+      [4, '4 days'],
+      [7, '7 days'],
+      [14, '14 days']
+    ];
+    const currentDays = Number(settings.defaultFollowUpDays ?? 4);
+    presets.forEach(([d, label]) => {
+      const p = create('button', label, 'preset-pill' + (currentDays === d ? ' active' : ''));
+      p.type = 'button';
+      p.onclick = () => {
+        settings.defaultFollowUpDays = d;
+        autoSaveSettings();
+        renderSettings();
+      };
+      presetWrap.append(p);
+    });
+
+    autoCard.append(
+      actionRow('Default Follow-up Reminder', 'Automatically sets a follow-up due date after sending an initial outreach email.', presetWrap),
+      actionRow(
+        `Email Template Cards (${settings.templates.length} saved)`,
+        'Create, edit, and preview your outreach templates directly on the Broadcast page.',
+        btnWithIcon('send', 'Manage Templates', () => { location.hash = '#broadcast'; }, 'btn-soft')
+      )
+    );
+
+    const personaCard = buildPersonaAndAddedToolsCard(() => {
+      autoSaveSettings();
+      renderSettings();
+    });
+    panel.append(personaCard, idCard, autoCard);
+  } else if (settingsTab === 'research') {
+    const rCfg = getResearchConfig();
+    const agentCfg = { ...defaultAgentConfig, ...(settings.agentConfig || {}) };
+    const saveResearchCfg = async (patch = {}, reRender = false) => {
+      const next = { ...getResearchConfig(), ...patch };
+      settings.researchConfig = next;
+      autoSaveSettings();
+      try {
+        await api('/api/research/jobs', { action: 'save_config', ...next });
+      } catch (err) {
+        report(err.message, true);
+      }
+      if (reRender) renderSettings();
+    };
+    const saveAgentCfg = (patch = {}, reRender = false) => {
+      settings.agentConfig = { ...agentCfg, ...patch };
+      autoSaveSettings();
+      if (reRender) renderSettings();
+    };
+
+    const makeToggle = (checked, onChange) => {
+      const wrap = create('label', '', 'toggle-switch');
+      const inp = create('input');
+      inp.type = 'checkbox';
+      inp.checked = Boolean(checked);
+      inp.onchange = () => onChange(Boolean(inp.checked));
+      wrap.append(inp, create('span', '', 'toggle-slider'), create('span', checked ? 'ON' : 'OFF'));
+      return wrap;
+    };
+
+    // 1. Schedule, Worker Pause & Daily Research Capacity
+    const capCard = create('article', '', 'surface card-pad stack');
+    const workerPill = create('span', rCfg.paused ? 'Worker Paused' : `Active · ${rCfg.dailyLimit}/day`, rCfg.paused ? 'pill wait' : 'pill');
+    capCard.append(cardHead(
+      'clock',
+      '',
+      'Schedule & Daily Research Capacity',
+      'Control when background folder research runs, how many businesses drain per day (up to 4 jobs per worker tick), and pause/resume scheduling.',
+      workerPill
+    ));
+
+    const schedGrid = create('div', '', 'grid-2');
+    const rTimeField = field('Daily Scheduled Start Time', 'runTime', (rCfg.runTime || '11:00').slice(0, 5), { type: 'time' });
+    const rZoneField = field('Time Zone (IANA)', 'timeZone', rCfg.timeZone || 'Africa/Lagos', { placeholder: 'e.g. Africa/Lagos, America/New_York, UTC' });
+    const tzDatalist = create('datalist');
+    tzDatalist.id = 'settings-research-tz';
+    for (const tz of [...new Set(['Africa/Lagos', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])]) {
+      tzDatalist.append(new Option(tz, tz));
+    }
+    rZoneField.lastChild.setAttribute('list', tzDatalist.id);
+    rTimeField.lastChild.onchange = () => {
+      if (/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rTimeField.lastChild.value)) {
+        saveResearchCfg({ runTime: rTimeField.lastChild.value }, true);
+      }
+    };
+    rZoneField.lastChild.onchange = () => {
+      const val = rZoneField.lastChild.value.trim();
+      if (val) saveResearchCfg({ timeZone: val }, true);
+    };
+    schedGrid.append(rTimeField, rZoneField);
+
+    const limitPresets = create('div', '', 'preset-pills');
+    for (const lim of [10, 20, 40, 75, 150]) {
+      const p = create('button', `${lim}/day`, 'preset-pill' + (Number(rCfg.dailyLimit) === lim ? ' active' : ''));
+      p.type = 'button';
+      p.onclick = () => saveResearchCfg({ dailyLimit: lim }, true);
+      limitPresets.append(p);
+    }
+    const customLimitField = field('Custom Daily Business Limit (1–500)', 'dailyLimit', String(rCfg.dailyLimit || 20), { type: 'number' });
+    customLimitField.lastChild.min = '1';
+    customLimitField.lastChild.max = '500';
+    customLimitField.lastChild.onchange = () => {
+      const n = Math.max(1, Math.min(500, Math.round(Number(customLimitField.lastChild.value) || 20)));
+      saveResearchCfg({ dailyLimit: n }, true);
+    };
+
+    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    capCard.append(
+      actionRow(
+        'Pause Background Research Worker',
+        'Stops new queued jobs from starting on cron ticks while keeping all completed dossiers and ready drafts available to review and send.',
+        makeToggle(rCfg.paused, val => saveResearchCfg({ paused: val }, true))
+      ),
+      schedGrid,
+      tzDatalist,
+      actionRow(
+        'Detected Browser Time Zone',
+        `Your device is currently in ${browserTz}.`,
+        button(`Use ${browserTz}`, () => saveResearchCfg({ timeZone: browserTz }, true), 'btn-soft')
+      ),
+      actionRow(
+        'Daily Research Limit Presets',
+        `Caps daily background research cost. A folder of 100 businesses takes ~${Math.ceil(100 / Math.max(1, rCfg.dailyLimit))} scheduled day(s) at ${rCfg.dailyLimit}/day.`,
+        limitPresets
+      ),
+      customLimitField
+    );
+
+    // 2. Research Mode, Contact Verification & Folder Intake Rules
+    const qualityCard = create('article', '', 'surface card-pad stack');
+    qualityCard.append(cardHead(
+      'sparkles',
+      'amber',
+      'Research Depth, Contact Verification & Folder Intake',
+      'Set default Standard vs Deep multi-run mode, contact quality gates for ready drafts, and folder intake exclusion rules.'
+    ));
+
+    const modePills = create('div', '', 'preset-pills');
+    for (const [mKey, mLbl] of [
+      ['standard', 'Standard (Fast · 1 pass)'],
+      ['deep', 'Deep Research (Multi-run · Web + MX)']
+    ]) {
+      const b = create('button', mLbl, 'preset-pill' + (rCfg.defaultMode === mKey ? ' active' : ''));
+      b.type = 'button';
+      b.onclick = () => saveResearchCfg({ defaultMode: mKey }, true);
+      modePills.append(b);
+    }
+
+    const excludeField = field('Default Folder Exclude Terms (comma-separated)', 'defaultExcludeTerms', rCfg.defaultExcludeTerms || '', {
+      placeholder: 'e.g. directory, wikipedia, association, gov, aggregator',
+      maxLength: 300
+    });
+    excludeField.lastChild.onchange = () => saveResearchCfg({ defaultExcludeTerms: excludeField.lastChild.value.trim() });
+
+    qualityCard.append(
+      actionRow(
+        'Default Research Mode',
+        'Deep Research collects evidence across 2 worker runs (deep internal crawl + external web/reviews/news + DNS MX check) and cites supporting pitch sources.',
+        modePills
+      ),
+      actionRow(
+        'Auto-Skip Previously Contacted & Suppressed Leads',
+        'Automatically excludes businesses with existing Gmail threads, unsubscribed, declined, or bounced status when starting folder research.',
+        makeToggle(rCfg.autoSkipContacted, val => saveResearchCfg({ autoSkipContacted: val }, true))
+      ),
+      actionRow(
+        'Require DNS MX-Valid Domain Email for Ready Drafts',
+        'When ON, discovered emails whose domain has no valid MX mail server records are routed to Needs Attention instead of Drafts to Review.',
+        makeToggle(rCfg.requireMxValid, val => saveResearchCfg({ requireMxValid: val }, true))
+      ),
+      actionRow(
+        'Allow Generic Role Inboxes (info@, hello@, contact@)',
+        'When OFF, generic role addresses are held in Needs Attention so you can verify a founder or named contact before approving outreach.',
+        makeToggle(rCfg.allowGenericEmails, val => saveResearchCfg({ allowGenericEmails: val }, true))
+      ),
+      excludeField
+    );
+
+    // 3. Retry Policy & Queue Shortcut
+    const retryCard = create('article', '', 'surface card-pad stack');
+    retryCard.append(cardHead(
+      'refresh',
+      'blue',
+      'Worker Retries & Error Backoff',
+      'Configure how many times the worker retries unreachable websites or transient AI errors before moving a job to Needs Attention.'
+    ));
+    const retryGrid = create('div', '', 'grid-2');
+    const maxRetriesField = selectField('Max Automatic Retries', 'maxRetries', {
+      '1': '1 attempt (Fail fast)',
+      '2': '2 attempts',
+      '3': '3 attempts (Recommended)',
+      '5': '5 attempts',
+      '8': '8 attempts'
+    }, String(rCfg.maxRetries || 3));
+    const backoffField = selectField('Retry Backoff Base Interval', 'retryBackoffMinutes', {
+      '5': '5 minutes',
+      '15': '15 minutes (Recommended)',
+      '30': '30 minutes',
+      '60': '60 minutes',
+      '120': '2 hours'
+    }, String(rCfg.retryBackoffMinutes || 15));
+    maxRetriesField.lastChild.onchange = () => saveResearchCfg({ maxRetries: Number(maxRetriesField.lastChild.value) || 3 });
+    backoffField.lastChild.onchange = () => saveResearchCfg({ retryBackoffMinutes: Number(backoffField.lastChild.value) || 15 });
+    retryGrid.append(maxRetriesField, backoffField);
+
+    retryCard.append(
+      retryGrid,
+      actionRow(
+        'Open Research Queue & Folder Batches',
+        'View live batch progress, tend to Needs Attention leads, and approve Gmail drafts.',
+        btnWithIcon('search', 'Open Research Queue', () => { location.hash = '#research'; }, 'btn-soft')
+      )
+    );
+
+    const agentCard = create('article', '', 'surface card-pad stack');
+    agentCard.append(cardHead(
+      'bot', 'blue', 'Agent Studio Settings',
+      'Set investigation depth, daily run capacity, competitor research, retry count, and pause new investigations.'
+    ));
+    const agentMode = selectField('Default investigation depth', 'defaultMode', {
+      deep: 'Deep research (recommended)', standard: 'Standard research'
+    }, agentCfg.defaultMode);
+    agentMode.lastChild.onchange = () => saveAgentCfg({ defaultMode: agentMode.lastChild.value }, true);
+    const agentLimit = field('Maximum new investigations per day (1–100)', 'dailyRunLimit', String(agentCfg.dailyRunLimit), { type: 'number' });
+    agentLimit.lastChild.min = '1';
+    agentLimit.lastChild.max = '100';
+    agentLimit.lastChild.onchange = () => saveAgentCfg({ dailyRunLimit: Math.max(1, Math.min(100, Math.round(Number(agentLimit.lastChild.value) || 10))) }, true);
+    const agentRetries = selectField('Maximum attempts per agent step', 'maxRetries', {
+      '1': '1 attempt', '2': '2 attempts', '3': '3 attempts', '5': '5 attempts', '8': '8 attempts'
+    }, String(agentCfg.maxRetries));
+    agentRetries.lastChild.onchange = () => saveAgentCfg({ maxRetries: Number(agentRetries.lastChild.value) || 3 }, true);
+    agentCard.append(
+      agentMode,
+      agentLimit,
+      agentRetries,
+      actionRow('Competitor research', 'Search for public competitor references and include them in the strategy dossier.', makeToggle(agentCfg.includeCompetitors, value => saveAgentCfg({ includeCompetitors: value }, true))),
+      actionRow('Pause new Agent Studio runs', 'Stops new investigations. Existing runs remain available to the background worker.', makeToggle(agentCfg.pauseNewRuns, value => saveAgentCfg({ pauseNewRuns: value }, true))),
+      actionRow('Open Agent Studio', 'Launch investigations and review completed dossiers and outreach drafts.', btnWithIcon('bot', 'Open Agent Studio', () => { location.hash = '#agents'; }, 'btn-soft'))
+    );
+
+    panel.append(capCard, qualityCard, retryCard, agentCard);
+  } else if (settingsTab === 'data') {
+    const scraperCard = create('article', '', 'surface card-pad');
+    const tierLevel = getUserTierLevel();
+    const autoBadge = create('span', settings.autoEnrichDiscovery ? 'Enabled' : 'Off by default', settings.autoEnrichDiscovery ? 'pill' : 'pill neutral');
+    scraperCard.append(cardHead(
+      'sparkles',
+      '',
+      'Discovery Scraper & Auto-Enrichment',
+      'Control automatic background website combing for emails, Cloudflare-protected addresses, logos, and ESP tech stacks during live discovery.',
+      autoBadge
+    ));
+
+    const toggleWrap = create('label', '', 'toggle-switch');
+    const toggleInput = create('input');
+    toggleInput.type = 'checkbox';
+    toggleInput.checked = Boolean(settings.autoEnrichDiscovery);
+    toggleInput.onchange = () => {
+      if (toggleInput.checked && tierLevel < 3) {
+        toggleInput.checked = false;
+        requireTier(3, 'Auto-Comb Websites During Discovery', 'Automatically crawl discovered websites for Cloudflare-decoded emails, JSON-LD contacts, business logos, and email-marketing stacks on Gold (Pro), Premium, and Diamond plans.');
+        return;
+      }
+      settings.autoEnrichDiscovery = Boolean(toggleInput.checked);
+      autoSaveSettings();
+      renderDiscoverMetaBar();
+      renderSettings();
+      report(settings.autoEnrichDiscovery
+        ? 'Enabled Auto-Comb Websites during live discovery.'
+        : 'Disabled Auto-Comb Websites (leads will scrape fast; enrich on demand anytime).');
+    };
+    const slider = create('span', '', 'toggle-slider');
+    const toggleTxt = create('span', settings.autoEnrichDiscovery ? 'ON' : 'OFF');
+    toggleWrap.append(toggleInput, slider, toggleTxt);
+
+    scraperCard.append(
+      actionRow(
+        'Auto-Comb Websites During Discovery (Gold+)',
+        'Off by default. Turn ON to automatically extract obfuscated/Cloudflare emails, social links, logos, and Klaviyo/Mailchimp/Shopify stacks as leads stream in.',
+        toggleWrap
+      )
+    );
+
+    const dataCard = create('article', '', 'surface card-pad');
+    dataCard.append(cardHead('folder', 'blue', 'Lead Data & Enrichment', 'Import, export, or bulk-enrich your saved business leads.'));
+
+    const missingCount = leads.filter(l => !l.email && l.website).length;
+    const dlTpl = create('a', 'Download Template');
+    dlTpl.href = '/business-import.csv';
+    dlTpl.download = 'business-import.csv';
+    dlTpl.className = 'secondary';
+    dlTpl.style.cssText = 'text-decoration:none;padding:9px 14px;border-radius:10px;border:1px solid var(--line);font-size:13.5px;font-weight:600;color:var(--ink)';
+
+    dataCard.append(
+      actionRow('Import Businesses (CSV)', 'Upload a Job Hunta or Bing Maps Scraper CSV file into your workspace.', btnWithIcon('plus', 'Import CSV', importLeads, 'btn-soft'), dlTpl),
+      actionRow('Export Saved Leads', `Download all ${leads.length} saved business lead(s) as a clean CSV spreadsheet.`, btnWithIcon('fileText', 'Export CSV', exportLeads, 'btn-soft')),
+      actionRow('Bulk Website Email Combing', missingCount ? `${missingCount} saved business(es) have websites without an email address yet.` : 'All saved businesses with websites already have emails or were combed.', btnWithIcon('sparkles', enrichingAll ? 'Combing…' : `Enrich Missing (${missingCount})`, enrichMissingEmails, 'btn-soft'))
+    );
+
+    const toolsCard = create('article', '', 'surface card-pad');
+    toolsCard.append(cardHead('settings', 'slate', 'Workspace Tools', 'Quick shortcuts and local cache controls.'));
+    toolsCard.append(
+      actionRow('Business Discovery', 'Jump straight to the multi-engine, store/ESP & Reddit scraper to find new leads.', btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; })),
+      actionRow('Reset Local Browser Cache', 'Clears cached browser data and reloads your latest workspace from Supabase.', button('Clear Local Cache', () => {
+        if (currentUser?.id) {
+          localStorage.removeItem(userLeadsKey(currentUser.id));
+          localStorage.removeItem(userSettingsKey(currentUser.id));
+        }
+        report('Local browser cache cleared. Reloading workspace…');
+        setTimeout(() => location.reload(), 600);
+      }, true))
+    );
+
+    // Buyer-Intent Surge & Bombora CSV Importer
+    const intentCard = create('article', '', 'surface card-pad stack');
+    intentCard.append(cardHead(
+      'trendingUp',
+      'amber',
+      'Buyer-Intent Signals (Bombora & External Intent Import)',
+      'Upload a Bombora Company Surge CSV (columns: Company, Domain, Topic, Surge Score) to boost AI Lead Scores and prioritize surging accounts.'
+    ));
+    intentCard.append(
+      actionRow(
+        'Import Bombora / Intent CSV',
+        'Enriches both your Saved Leads and the Job Hunta B2B Contact Database with Surge Topics.',
+        btnWithIcon('plus', 'Upload Intent CSV', () => {
+          const inp = document.createElement('input');
+          inp.type = 'file';
+          inp.accept = '.csv,text/csv';
+          inp.onchange = async () => {
+            const file = inp.files?.[0];
+            if (!file) return;
+            const text = await file.text();
+            const lines = text.split(/\r?\n/).filter(Boolean);
+            if (lines.length < 2) { report('CSV needs a header row and at least 1 intent record.', true); return; }
+            const hdr = lines[0].split(',').map(h => h.replace(/^"|"$/g, '').trim().toLowerCase());
+            const domIdx = hdr.findIndex(h => /domain|website|url/.test(h));
+            const nameIdx = hdr.findIndex(h => /company|name|business/.test(h));
+            const topIdx = hdr.findIndex(h => /topic|intent|category/.test(h));
+            const scIdx = hdr.findIndex(h => /score|surge/.test(h));
+            const signals = lines.slice(1, 350).map(ln => {
+              const cols = ln.split(',').map(c => c.replace(/^"|"$/g, '').trim());
+              return {
+                domain: domIdx >= 0 ? cols[domIdx] : '',
+                companyName: nameIdx >= 0 ? cols[nameIdx] : '',
+                topic: topIdx >= 0 ? cols[topIdx] : 'Bombora Company Surge',
+                surgeScore: scIdx >= 0 ? Number(cols[scIdx]) || 80 : 80
+              };
+            }).filter(r => r.domain || r.companyName);
+            try {
+              const res = await api('/api/intent/ingest', { signals });
+              report(`Imported ${res.indexedCompanies} intent records (${res.enrichedLeads} saved leads boosted)!`);
+            } catch (err) { report(err.message, true); }
+          };
+          inp.click();
+        }, 'btn-soft')
+      )
+    );
+
+    panel.append(scraperCard, intentCard, dataCard, toolsCard);
+  } else if (settingsTab === 'account') {
+    const tierLabel = currentUser?.usage?.label || 'Basic';
+    const accCard = create('article', '', 'surface card-pad');
+    const tierPill = create('span', '', 'pill');
+    tierPill.append(planBadgeEl(getActiveTier().key, 24), document.createTextNode(`${tierLabel} Plan`));
+    accCard.append(cardHead('crown', 'amber', 'Account & Subscription', 'Your Job Hunta identity, unique workspace ID, and daily quota tier.', tierPill));
+
+    accCard.append(
+      kvItem('Account Name', currentUser?.name || settings.senderName || 'Job Hunta User'),
+      kvItem('Email Address', currentUser?.email || '—'),
+      kvItem('Unique Workspace ID', currentUser?.id || '—'),
+      actionRow('Usage & Tier Limits', 'Track your daily searches, email quota, and compare available plans.', btnWithIcon('barChart', 'Open Profile & Usage', () => { location.hash = '#profile'; }, 'btn-soft'))
+    );
+
+    const secCard = create('article', '', 'surface card-pad');
+    secCard.append(
+      cardHead('lock', 'slate', 'Session & Security', 'Manage your active login session on this device.'),
+      actionRow('Sign Out of Job Hunta', 'Securely end your current session and return to the sign-in screen.', btnWithIcon('logOut', 'Log Out', async () => {
+        try { await api('/api/auth/logout', {}); } catch {}
+        showAuthScreen();
+      }, 'danger'))
+    );
+
+    panel.append(accCard, secCard);
+  }
+
+  shell.append(navShell, panel);
+  container.replaceChildren(topHeader, shell);
+}
+
+/* ---------------- SHARED HELPERS & MODALS ---------------- */
+function field(label, name, value = '', { type = 'text', required = false, maxLength = 160, placeholder = '' } = {}) {
+  const wrapper = create('label', label);
+  const input = create(type === 'textarea' ? 'textarea' : 'input');
+  if (type !== 'textarea') input.type = type;
+  input.name = name;
+  input.value = value || '';
+  input.required = required;
+  if (placeholder) input.placeholder = placeholder;
+  if (type !== 'date' && type !== 'number') input.maxLength = maxLength;
+  wrapper.append(input);
+  return wrapper;
+}
+
+function selectField(label, name, optionsMap, currentValue = '') {
+  const wrapper = create('label', label);
+  const select = create('select');
+  select.name = name;
+  for (const [value, text] of Object.entries(optionsMap)) select.add(new Option(text, value));
+  select.value = currentValue || '';
+  wrapper.append(select);
+  return wrapper;
+}
+
+function show(title, ...content) {
+  $('#dialog-title').textContent = title;
+  $('#dialog-body').replaceChildren(...content);
+  if (!dialog.open) dialog.showModal();
+}
+
+function editLead(lead) {
+  const form = create('form', '', 'stack');
+  const submit = create('button', 'Save Lead');
+  const feedback = create('div', '', 'small');
+  const statusSelect = selectField('Lead status', 'classification', { '': 'Automatic', ...statusNames }, lead?.classification || '');
+  const actions = create('div', '', 'actions');
+  actions.append(submit);
+  if (lead) actions.append(button('Delete', () => { dialog.close(); deleteLead(lead); }, 'danger'));
+
+  form.append(
+    field('Business name', 'name', lead?.name, { required: true }),
+    field('Industry', 'industry', lead?.industry),
+    field('City', 'city', lead?.city),
+    field('Business email', 'email', lead?.email, { type: 'email', maxLength: 254 }),
+    field('Phone number', 'phone', lead?.phone, { type: 'tel', maxLength: 80 }),
+    field('Website', 'website', lead?.website, { type: 'url', maxLength: 1024 }),
+    field('Address', 'address', lead?.address, { maxLength: 400 }),
+    field('Notes', 'about', lead?.about, { type: 'textarea', maxLength: 6000 }),
+    statusSelect,
+    field('Follow-up date', 'due', lead?.due, { type: 'date' }),
+    feedback,
+    actions
+  );
+  form.onsubmit = event => {
+    event.preventDefault();
+    const values = Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, v.trim()]));
+    if (!values.name) { feedback.textContent = 'Enter a business name.'; return; }
+    if (duplicate(values, lead?.id)) { feedback.textContent = 'This business is already saved.'; return; }
+    if (lead) Object.assign(lead, values);
+    else leads.unshift({ ...values, id: crypto.randomUUID(), savedAt: Date.now(), threads: [] });
+    persist();
+    if (results.length) renderResults();
+    dialog.close();
+  };
+  show(lead ? 'Edit ' + lead.name : 'Add a Lead', form);
+}
+
+function importLeads() {
+  if (!requireTier(3, 'CSV Import & Export', 'Import external Job Hunta or Bing Maps Scraper CSV files on Gold (Pro) and above.')) return;
+  const form = create('form', '', 'stack');
+  const label = create('label', 'Business CSV (Job Hunta or Bing Maps Scraper format)');
+  const file = create('input');
+  file.type = 'file'; file.accept = '.csv,text/csv'; file.required = true;
+  label.append(file);
+  const template = create('a', 'Download CSV template');
+  template.href = '/business-import.csv'; template.download = 'business-import.csv';
+  const feedback = create('div', '', 'small');
+  const submit = create('button', 'Import Businesses');
+  form.append(template, label, feedback, submit);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    try {
+      const { businesses, errors } = readBusinessCsv(await file.files[0].text());
+      let added = 0, skipped = 0;
+      for (const b of businesses) {
+        if (duplicate(b)) skipped++;
+        else { leads.unshift({ ...b, id: crypto.randomUUID(), savedAt: Date.now(), threads: [] }); added++; }
+      }
+      persist();
+      feedback.textContent = `${added} imported, ${skipped} duplicates skipped, ${errors.length} invalid rows.`;
+    } catch (e) { feedback.textContent = e.message; }
+    finally { submit.disabled = false; }
+  };
+  show('Import Businesses', form);
+}
+
+function exportLeads() {
+  if (!requireTier(3, 'CSV Import & Export', 'Export your enriched business leads and audit scores to CSV on Gold (Pro) and above.')) return;
+  if (!leads.length) return;
+  const csv = writeBusinessCsv(leads);
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  const link = create('a');
+  link.href = url; link.download = `jobhunta-leads-${new Date().toLocaleDateString('en-CA')}.csv`;
+  document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+  report(`Exported ${leads.length} lead(s) to CSV.`);
+}
+
+async function enrichMissingEmails() {
+  if (!requireTier(4, 'Bulk Website Email & Audit Combing', 'Batch-crawl all saved leads lacking email addresses in one click on Premium (Agency) and Diamond plans.')) return;
+  const targets = leads.filter(lead => !lead.email && lead.website);
+  if (!targets.length || enrichingAll) return;
+  enrichingAll = true;
+  renderLeads();
+  let foundCount = 0;
+  let processed = 0;
+  let cursor = 0;
+  const concurrency = Math.min(4, targets.length);
+  const enrichBtn = $('#enrich-all');
+  try {
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (cursor < targets.length) {
+        const lead = targets[cursor++];
+        if (!lead) break;
+        try {
+          const res = await api('/api/enrich', { website: lead.website });
+          applyEnrichmentToItem(lead, res);
+          if (res.email) foundCount++;
+        } catch {}
+        processed++;
+        if (enrichBtn) {
+          enrichBtn.textContent = `Combing ${processed}/${targets.length} (${foundCount} found)…`;
+        }
+        if (processed % 8 === 0) scheduleAutoPersist(false);
+      }
+    }));
+    persist();
+    report(foundCount ? `Found emails for ${foundCount} of ${targets.length} business(es).` : `Scanned ${targets.length} website(s); no new public emails found.`);
+  } finally {
+    enrichingAll = false;
+    renderLeads();
+  }
+}
+
+function interpolateTemplate(text = '', lead = {}) {
+  const activePersona = getCurrentPersonaState().persona;
+  const fallbackService = settings.senderService || activePersona.defaultService || 'digital growth and conversion optimization';
+  const fallbackOpp = !lead.website
+    ? 'launching a modern conversion-ready website'
+    : lead.searchRank >= 11
+      ? `moving ${lead.name || 'your business'} higher in ${lead.city || 'local'} search results`
+      : `improving ${lead.name || 'your'} website conversions and client inquiries`;
+  return text
+    .replace(/\{\{\s*business_name\s*\}\}/gi, lead.name || 'there')
+    .replace(/\{\{\s*city\s*\}\}/gi, lead.city || 'your area')
+    .replace(/\{\{\s*industry\s*\}\}/gi, lead.industry || 'local')
+    .replace(/\{\{\s*your_name\s*\}\}/gi, settings.senderName || currentUser?.name || 'Team')
+    .replace(/\{\{\s*your_service\s*\}\}/gi, fallbackService)
+    .replace(/\{\{\s*specific_opportunity\s*\}\}/gi, fallbackOpp)
+    .replace(/\[your service\]/gi, fallbackService)
+    .replace(/\[your name\]/gi, settings.senderName || currentUser?.name || 'Team');
+}
+
+function futureDateString(days) {
+  if (!days || days <= 0) return '';
+  const date = new Date(); date.setDate(date.getDate() + days);
+  return date.toLocaleDateString('en-CA');
+}
+
+function formatBytes(bytes = 0) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+async function compressImageIfNeeded(file, dataUrl) {
+  if (!file.type.startsWith('image/') || file.type === 'image/gif' || file.size <= 600 * 1024) {
+    return { dataUrl, mimeType: file.type || 'application/octet-stream', size: file.size, filename: file.name };
+  }
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = dataUrl;
+    });
+    const maxDim = 1600;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const compressedUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const b64Len = compressedUrl.length - compressedUrl.indexOf(',') - 1;
+    const approxBytes = Math.floor((b64Len * 3) / 4);
+    if (approxBytes < file.size) {
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
+      return { dataUrl: compressedUrl, mimeType: 'image/jpeg', size: approxBytes, filename: `${baseName}.jpg` };
+    }
+  } catch {}
+  return { dataUrl, mimeType: file.type || 'application/octet-stream', size: file.size, filename: file.name };
+}
+
+function createAttachmentPicker() {
+  const MAX_TOTAL_BYTES = 3 * 1024 * 1024; // Keeps base64 + JSON safely under Vercel's 4.5 MB limit
+  const attached = [];
+  const box = create('div', '', 'attach-box');
+  const bar = create('div', '', 'attach-bar');
+  const input = create('input');
+  input.type = 'file';
+  input.multiple = true;
+  input.accept = 'image/*,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.csv,.txt,.zip';
+  input.hidden = true;
+
+  const pickBtn = btnWithIcon('paperclip', `Attach Images / Files${getUserTierLevel() < 2 ? ' [Starter+]' : ''}`, () => {
+    if (!requireTier(2, 'Email File & Image Attachments', 'Attach screenshots, audit graphics, and proposal PDFs to your outreach emails on Silver (Starter) and above.')) return;
+    input.click();
+  }, 'btn-soft', 14);
+  const note = create('small', 'Max 5 files · 3 MB total (large images auto-compress)', 'small');
+  bar.append(pickBtn, note, input);
+
+  const chips = create('div', '', 'attach-chips');
+  const renderChips = () => {
+    chips.replaceChildren();
+    attached.forEach((item, idx) => {
+      const chip = create('div', '', 'attach-chip');
+      if (item.previewUrl) {
+        const img = create('img', '', 'attach-thumb');
+        img.src = item.previewUrl;
+        img.alt = item.filename;
+        chip.append(img);
+      } else {
+        chip.append(iconEl('fileText', 15));
+      }
+      chip.append(create('span', item.filename), create('small', formatBytes(item.size)));
+      const rm = create('button', '', 'attach-rm');
+      rm.type = 'button';
+      rm.setAttribute('aria-label', `Remove ${item.filename}`);
+      rm.append(iconEl('x', 13));
+      rm.onclick = () => { attached.splice(idx, 1); renderChips(); };
+      chip.append(rm);
+      chips.append(chip);
+    });
+  };
+
+  input.onchange = async () => {
+    const files = [...(input.files || [])];
+    input.value = '';
+    for (const file of files) {
+      if (attached.length >= 5) { report('You can attach up to 5 files per email.', true); break; }
+      const rawDataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read file.'));
+        reader.readAsDataURL(file);
+      });
+      const processed = await compressImageIfNeeded(file, rawDataUrl);
+      const currentTotal = attached.reduce((s, a) => s + a.size, 0);
+      if (currentTotal + processed.size > MAX_TOTAL_BYTES) {
+        report(`"${processed.filename}" exceeds the 3 MB total attachment limit (${formatBytes(processed.size)}). Try a smaller file.`, true);
+        continue;
+      }
+      const commaIdx = processed.dataUrl.indexOf(',');
+      const dataBase64 = commaIdx !== -1 ? processed.dataUrl.slice(commaIdx + 1) : '';
+      attached.push({
+        filename: processed.filename,
+        mimeType: processed.mimeType,
+        size: processed.size,
+        dataBase64,
+        previewUrl: processed.mimeType.startsWith('image/') ? processed.dataUrl : ''
+      });
+    }
+    renderChips();
+  };
+
+  box.append(bar, chips);
+  return {
+    el: box,
+    getAttachments: () => attached.map(({ filename, mimeType, dataBase64 }) => ({ filename, mimeType, dataBase64 })),
+    addFilePayload: ({ filename, mimeType, dataBase64, size }) => {
+      if (attached.length >= 5) return false;
+      attached.push({
+        filename,
+        mimeType,
+        size: size || Math.round((dataBase64.length * 3) / 4),
+        dataBase64,
+        previewUrl: mimeType.startsWith('image/') ? `data:${mimeType};base64,${dataBase64}` : ''
+      });
+      renderChips();
+      return true;
+    },
+    clear: () => { attached.length = 0; renderChips(); }
+  };
+}
+
+function composeDirectEmail({ defaultTo = '', defaultSubject = '', defaultBody = '' } = {}) {
+  const form = create('form', '', 'stack');
+  const to = field('To (any email address)', 'to', defaultTo, { type: 'email', required: true, maxLength: 254, placeholder: 'you@example.com' });
+  const subject = field('Subject', 'subject', defaultSubject, { required: true, maxLength: 160, placeholder: 'e.g. Test email from Job Hunta' });
+  const body = field('Message', 'body', defaultBody, { type: 'textarea', required: true, maxLength: 16000, placeholder: 'Write your message here…' });
+  body.lastChild.style.minHeight = '160px';
+  const picker = createAttachmentPicker();
+  const feedback = create('div', '', 'small');
+  const submit = create('button', 'Send via Gmail');
+  submit.disabled = !account.mailbox;
+  const requestId = crypto.randomUUID();
+  if (!account.mailbox) feedback.textContent = 'Connect your Gmail account in Settings → Integrations before sending.';
+
+  form.append(to, subject, body, picker.el, feedback, submit);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(form));
+    if (!values.to.trim() || !values.subject.trim() || !values.body.trim()) {
+      feedback.textContent = 'Enter a recipient email, subject, and message.';
+      return;
+    }
+    submit.disabled = true;
+    feedback.textContent = 'Sending…';
+    try {
+      const toAddr = values.to.trim();
+      const subj = values.subject.trim();
+      const sent = await api('/api/send', {
+        to: toAddr,
+        subject: subj,
+        body: values.body.trim(),
+        attachments: picker.getAttachments(),
+        direct: true,
+        requestId
+      });
+      let targetLead = leads.find(l => norm(l.email) === norm(toAddr));
+      if (!targetLead) {
+        targetLead = {
+          id: crypto.randomUUID(),
+          name: toAddr.split('@')[0],
+          email: toAddr,
+          folder: 'Direct Emails',
+          savedAt: Date.now(),
+          threads: []
+        };
+        leads.unshift(targetLead);
+      }
+      if (!targetLead.threads) targetLead.threads = [];
+      const conv = { id: sent.threadId, mailbox: account.mailbox, subject: subj, time: Date.now(), to: toAddr };
+      if (!targetLead.threads.some(t => t.id === sent.threadId)) targetLead.threads.push(conv);
+      if (!targetLead.due && settings.defaultFollowUpDays > 0) targetLead.due = futureDateString(settings.defaultFollowUpDays);
+      selectedInboxKey = threadKey(conv);
+      if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
+      pushNotification({
+        icon: 'send',
+        tone: '',
+        title: `Email sent to ${toAddr}`,
+        sub: subj,
+        targetHash: '#inbox',
+        inboxKey: norm(toAddr)
+      });
+      persist();
+      dialog.close();
+      report(`Email sent to ${toAddr}! It is now tracked in your Inbox for replies and follow-ups.`);
+      syncThread(targetLead, conv).then(() => renderInbox()).catch(() => {});
+    } catch (e) {
+      feedback.textContent = e.message;
+      submit.disabled = false;
+    }
+  };
+  show(defaultTo ? 'Send Test Email' : 'Compose Direct Email', form);
+}
+
+function compose(lead, conversation, parent, customPitch = null) {
+  const form = create('form', '', 'stack');
+  const recipient = parent
+    ? (parent.sent ? (parent.to || conversation?.to || lead.email) : (parent.replyTo || parent.from))
+        .match(/<([^>]+)>/)?.[1] || (parent.sent ? (parent.to || conversation?.to || lead.email) : (parent.replyTo || parent.from))
+    : customPitch?.to || lead.email;
+
+  const defaultTpl = parent ? (settings.templates.find(t => t.id === 'followup') || settings.templates[0]) : settings.templates[0];
+  const tplWrapper = create('label', 'Template');
+  const tplSelect = create('select');
+  tplSelect.add(new Option(customPitch ? 'AI Generated Pitch' : 'Select a template…', ''));
+  for (const tpl of settings.templates) tplSelect.add(new Option(tpl.name, tpl.id));
+  if (!parent && !customPitch && defaultTpl) tplSelect.value = defaultTpl.id;
+  tplWrapper.append(tplSelect);
+
+  const to = field('To', 'to', recipient, { type: 'email', required: true, maxLength: 254 });
+  if (customPitch?.to) to.lastChild.readOnly = true;
+  const subject = field('Subject', 'subject', customPitch?.subject || interpolateTemplate(defaultTpl?.subject || 'Quick introduction to {{business_name}}', lead), { required: true });
+  const body = field('Message', 'body', customPitch?.body || interpolateTemplate(defaultTpl?.body || '', lead), { type: 'textarea', required: true, maxLength: 16000 });
+  body.lastChild.style.minHeight = '190px';
+  const picker = createAttachmentPicker();
+  if (Array.isArray(customPitch?.attachments)) {
+    for (const att of customPitch.attachments) picker.addFilePayload(att);
+  }
+
+  // AI Research Proof, Pictures & Documents Quick-Bundle Bar inside Composer
+  const proofBar = create('div', '', 'composer-proof-bar');
+  const proofHead = create('div', '', 'composer-proof-head');
+  const richCbLabel = create('label', '', 'evidence-select-row');
+  const richCb = create('input');
+  richCb.type = 'checkbox';
+  richCb.checked = Boolean(customPitch?.richProofDefault);
+  richCbLabel.append(richCb, document.createTextNode('Embed Rich Clickable Links & Visual Proof Card inside Email (HTML)'));
+  proofHead.append(create('strong', 'AI Research Proof & Attachments'), richCbLabel);
+
+  const proofBtns = create('div', '', 'composer-proof-btns');
+  proofBtns.append(
+    btnWithIcon('fileText', '+ Research Doc (.html)', () => {
+      if (!requireTier(2, 'Attach Visual Research Evidence Report', 'Attach visual research reports and files directly in Gmail on Silver (Starter) and above.')) return;
+      const att = makeResearchHtmlAttachment(lead);
+      if (picker.addFilePayload(att)) report(`Attached ${att.filename}.`);
+    }, 'btn-soft', 12),
+    btnWithIcon('camera', '+ Captured Pictures', async e => {
+      if (!requireTier(2, 'Attach Captured Website Pictures', 'Attach captured site visuals and files directly in Gmail on Silver (Starter) and above.')) return;
+      const btn = e.currentTarget;
+      const prev = [...btn.childNodes];
+      btn.disabled = true;
+      btn.textContent = 'Fetching pictures…';
+      try {
+        const { chosenImages, images } = getSelectedEvidenceForLead(lead);
+        const targets = (chosenImages.length ? chosenImages : images).slice(0, 3);
+        if (!targets.length) {
+          report('No website pictures captured yet — scan the business website first.', true);
+          return;
+        }
+        const res = await api('/api/evidence-assets', {
+          items: targets.map(i => ({ url: i.url, label: i.label }))
+        });
+        let added = 0;
+        for (const att of res.attachments || []) {
+          if (picker.addFilePayload(att)) added++;
+        }
+        report(added ? `Attached ${added} captured picture(s) to email.` : 'Could not fetch downloadable image files from this site; inline links will still work.');
+      } catch (err) {
+        report(err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.replaceChildren(...prev);
+      }
+    }, 'btn-soft', 12),
+    btnWithIcon('folder', '+ 4-Phase Solution Pack', () => {
+      if (!requireTier(4, 'Attach 4-Phase Client Solution Pack', 'Attach standalone 4-phase turnaround proposals on Premium (Agency) and Diamond plans.')) return;
+      const att = makeSolutionPackAttachment(lead);
+      if (picker.addFilePayload(att)) report(`Attached ${att.filename}.`);
+    }, 'btn-soft', 12),
+    btnWithIcon('globe', '+ Insert Verified Links', () => {
+      const { chosenLinks, links } = getSelectedEvidenceForLead(lead);
+      const list = (chosenLinks.length ? chosenLinks : links).slice(0, 6);
+      if (!list.length) {
+        report('No verified links recorded for this lead yet.', true);
+        return;
+      }
+      const block = `\n\nVERIFIED PAGES & LINKS REVIEWED:\n` + list.map(l => `• ${l.category}: ${l.url}${l.note ? ` (${l.note})` : ''}`).join('\n');
+      body.lastChild.value = body.lastChild.value.trimEnd() + block;
+      richCb.checked = true;
+      report('Inserted verified links into email message.');
+    }, 'btn-soft', 12)
+  );
+  proofBar.append(proofHead, proofBtns);
+
+  tplSelect.onchange = () => {
+    const chosen = settings.templates.find(t => t.id === tplSelect.value);
+    if (!chosen) return;
+    if (!parent) subject.lastChild.value = interpolateTemplate(chosen.subject, lead);
+    body.lastChild.value = interpolateTemplate(chosen.body, lead);
+  };
+  const feedback = create('div', '', 'small');
+  const submit = create('button', 'Send via Gmail');
+  submit.disabled = !account.mailbox;
+  const requestId = crypto.randomUUID();
+  if (!account.mailbox) feedback.textContent = 'Connect Gmail in Settings before sending.';
+  form.append(tplWrapper, to, subject, body, proofBar, picker.el, feedback, submit);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(form));
+    if (!values.body.trim() || !values.subject.trim() || /\[(?:your |specific )|\{\{[^}]+\}\}/.test(values.body)) {
+      feedback.textContent = 'Complete the subject and replace any template placeholders.'; return;
+    }
+    if (blocked(values.to)) { feedback.textContent = 'Address is unsubscribed or bounced.'; return; }
+    submit.disabled = true; feedback.textContent = 'Sending…';
+    try {
+      const htmlBody = richCb.checked ? buildRichHtmlEmailWithEvidence(values.body, lead, true) : '';
+      if (customPitch?.researchFingerprint) await workspaceWrite;
+      const sent = await api('/api/send', {
+        ...values,
+        ...(htmlBody ? { htmlBody } : {}),
+        leadId: lead.id,
+        researchFingerprint: customPitch?.researchFingerprint,
+        attachments: picker.getAttachments(),
+        requestId,
+        threadId: conversation?.id,
+        parentId: parent?.id
+      });
+      if (!conversation && !lead.threads.some(i => i.id === sent.threadId)) {
+        lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: values.subject, time: Date.now(), to: values.to });
+      }
+      if (!lead.email) lead.email = values.to;
+      if (!lead.due && settings.defaultFollowUpDays > 0) lead.due = futureDateString(settings.defaultFollowUpDays);
+      customPitch?.onSent?.(sent);
+      if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
+      pushNotification({
+        icon: 'send',
+        tone: '',
+        title: `Email sent to ${lead.name}`,
+        sub: `${values.subject} (${values.to})`,
+        targetHash: '#inbox',
+        inboxKey: norm(values.to)
+      });
+      persist(); dialog.close();
+      report(sent.trackingError ? 'Email sent, but Inbox tracking could not be saved.' : 'Email sent to ' + values.to + '.', sent.trackingError);
+    } catch (e) { feedback.textContent = e.message; submit.disabled = false; }
+  };
+  show('Email ' + lead.name, form);
+}
+
+function renderAccount() {
+  updateHeaderBadges();
+  renderDashboard();
+  renderInbox();
+  renderSettings();
+}
+
+const dismissedNotifs = new Set();
+let notificationEvents = [];
+const userNotifsKey = userId => `jobhunta.notifs.v1.${userId}`;
+
+function loadUserNotifications(userId) {
+  if (!userId) return [];
+  try {
+    const raw = JSON.parse(localStorage.getItem(userNotifsKey(userId)) || '[]');
+    return Array.isArray(raw) ? raw.slice(0, 30) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveUserNotifications() {
+  if (!currentUser?.id) return;
+  try {
+    localStorage.setItem(userNotifsKey(currentUser.id), JSON.stringify(notificationEvents.slice(0, 30)));
+  } catch {}
+}
+
+function formatRelativeTime(ts) {
+  if (!ts) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - Number(ts)) / 1000));
+  if (diffSec < 45) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return new Date(Number(ts)).toLocaleDateString();
+}
+
+function pushNotification({ icon = 'bell', tone = '', title = '', sub = '', targetHash = '', folder = '', inboxKey = '' }) {
+  if (!title) return;
+  const ev = {
+    id: 'ev_' + crypto.randomUUID(),
+    icon,
+    tone,
+    title,
+    sub,
+    targetHash,
+    folder,
+    inboxKey,
+    time: Date.now(),
+    unread: true
+  };
+  notificationEvents.unshift(ev);
+  if (notificationEvents.length > 30) notificationEvents.length = 30;
+  saveUserNotifications();
+  updateHeaderBadges();
+}
+
+function buildNotifications() {
+  const items = [];
+
+  // 1. Live Real-Time Events (Inbox messages, Search discovery, Combing, Quota Limit hits)
+  for (const ev of notificationEvents) {
+    items.push({
+      id: ev.id,
+      isEvent: true,
+      unread: Boolean(ev.unread),
+      time: ev.time,
+      icon: ev.icon || 'bell',
+      tone: ev.tone || '',
+      title: ev.title,
+      sub: ev.sub || '',
+      action: () => {
+        ev.unread = false;
+        saveUserNotifications();
+        if (ev.folder) { selectedLeadFolder = ev.folder; leadsPage = 1; }
+        if (ev.inboxKey) { selectedInboxKey = ev.inboxKey; }
+        if (ev.targetHash) location.hash = ev.targetHash;
+        updateHeaderBadges();
+      }
+    });
+  }
+
+  // 2. Active Workspace Alerts & Quota Monitors
+  const dueLeads = leads.filter(l => leadStatus(l) === 'Follow-up due');
+  const repliedLeads = leads.filter(l => leadStatus(l) === 'Replied' || leadStatus(l) === 'Interested');
+  const missingEmailLeads = leads.filter(l => !l.email && l.website);
+
+  if (dueLeads.length && !dismissedNotifs.has('due')) {
+    items.push({
+      id: 'due',
+      unread: true,
+      icon: 'bell',
+      tone: 'amber',
+      title: `${dueLeads.length} follow-up${dueLeads.length === 1 ? '' : 's'} due`,
+      sub: dueLeads.slice(0, 2).map(l => l.name).join(', ') + (dueLeads.length > 2 ? ` +${dueLeads.length - 2} more` : ''),
+      action: () => jumpToLeadsFilter('Follow-up due')
+    });
+  }
+  if (repliedLeads.length && !dismissedNotifs.has('replied') && !notificationEvents.some(e => e.icon === 'mail' && e.unread)) {
+    items.push({
+      id: 'replied',
+      unread: true,
+      icon: 'mail',
+      tone: '',
+      title: `${repliedLeads.length} warm repl${repliedLeads.length === 1 ? 'y' : 'ies'} in Inbox`,
+      sub: 'Open Outreach Inbox to respond while interest is fresh.',
+      action: () => { location.hash = '#inbox'; }
+    });
+  }
+  const usage = currentUser?.usage;
+  if (usage?.dailySearchLimit && (usage.searchesToday || 0) >= Math.ceil(usage.dailySearchLimit * 0.8) && !dismissedNotifs.has('quota_search')) {
+    const reached = (usage.searchesToday || 0) >= usage.dailySearchLimit;
+    items.push({
+      id: 'quota_search',
+      unread: reached,
+      icon: 'barChart',
+      tone: reached ? 'warn' : 'amber',
+      title: reached ? 'Daily search limit reached!' : `Search quota at ${Math.min(100, Math.round(((usage.searchesToday || 0) / usage.dailySearchLimit) * 100))}%`,
+      sub: `${usage.searchesToday || 0} of ${usage.dailySearchLimit} searches used today.`,
+      action: () => { location.hash = '#profile'; }
+    });
+  }
+  if (usage?.dailyEmailLimit && (usage.emailsToday || 0) >= Math.ceil(usage.dailyEmailLimit * 0.8) && !dismissedNotifs.has('quota_email')) {
+    const reached = (usage.emailsToday || 0) >= usage.dailyEmailLimit;
+    items.push({
+      id: 'quota_email',
+      unread: reached,
+      icon: 'mail',
+      tone: reached ? 'warn' : 'amber',
+      title: reached ? 'Daily email limit reached!' : `Email quota at ${Math.min(100, Math.round(((usage.emailsToday || 0) / usage.dailyEmailLimit) * 100))}%`,
+      sub: `${usage.emailsToday || 0} of ${usage.dailyEmailLimit} emails sent today.`,
+      action: () => { location.hash = '#profile'; }
+    });
+  }
+  if (!account.mailbox && !dismissedNotifs.has('gmail')) {
+    items.push({
+      id: 'gmail',
+      icon: 'mail',
+      tone: 'amber',
+      title: 'Connect Gmail to send outreach',
+      sub: 'Link your Google account in Settings to unlock Broadcast & Inbox.',
+      action: () => { settingsTab = 'integrations'; location.hash = '#settings'; }
+    });
+  }
+  if (missingEmailLeads.length && !dismissedNotifs.has('missing')) {
+    items.push({
+      id: 'missing',
+      icon: 'sparkles',
+      tone: 'blue',
+      title: `${missingEmailLeads.length} lead${missingEmailLeads.length === 1 ? '' : 's'} ready for email combing`,
+      sub: 'Click to scan their websites for public email addresses.',
+      action: () => { location.hash = '#leads'; enrichMissingEmails(); }
+    });
+  }
+  return items;
+}
+
+function setNotificationsOpen(open) {
+  const pop = $('#notif-popover');
+  const btn = $('#header-bell-btn');
+  if (!pop || !btn) return;
+  pop.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
+  if (open) {
+    renderNotificationsPopover();
+    // Mark live events as read once viewed
+    let changed = false;
+    for (const ev of notificationEvents) {
+      if (ev.unread) { ev.unread = false; changed = true; }
+    }
+    if (changed) {
+      saveUserNotifications();
+      updateHeaderBadges();
+    }
+  }
+}
+
+function renderNotificationsPopover() {
+  const pop = $('#notif-popover');
+  if (!pop) return;
+  const items = buildNotifications();
+  const head = create('div', '', 'notif-head');
+  const h3 = create('h3');
+  h3.append(document.createTextNode('Notifications'));
+  if (items.length) h3.append(create('span', String(items.length), 'pill'));
+  const headActs = create('div', '', 'notif-head-actions');
+  if (items.length) {
+    headActs.append(button('Clear all', () => {
+      items.forEach(i => dismissedNotifs.add(i.id));
+      notificationEvents = [];
+      saveUserNotifications();
+      updateHeaderBadges();
+      renderNotificationsPopover();
+    }, 'link-btn'));
+  }
+  const closeNotifBtn = create('button', '', 'notif-close-btn');
+  closeNotifBtn.type = 'button';
+  closeNotifBtn.setAttribute('aria-label', 'Close notifications');
+  closeNotifBtn.append(iconEl('x', 14));
+  closeNotifBtn.onclick = () => setNotificationsOpen(false);
+  headActs.append(closeNotifBtn);
+  head.append(h3, headActs);
+
+  const body = create('div', '', 'notif-list');
+  if (items.length) {
+    for (const item of items) {
+      const row = create('button', '', 'notif-item' + (item.unread ? ' unread' : ''));
+      row.type = 'button';
+      const ico = create('div', '', `notif-ico ${item.tone}`);
+      ico.append(iconEl(item.icon, 16));
+      const txt = create('div', '', 'notif-body');
+      const topLine = create('div', '', 'notif-top-line');
+      topLine.append(create('strong', item.title));
+      if (item.time) topLine.append(create('span', formatRelativeTime(item.time), 'notif-time'));
+      txt.append(topLine, create('small', item.sub));
+      row.append(ico, txt, iconEl('chevronRight', 15));
+      row.onclick = () => {
+        setNotificationsOpen(false);
+        item.action();
+      };
+      body.append(row);
+    }
+  } else {
+    const emptyEl = create('div', '', 'notif-empty');
+    const ic = create('div', '', 'empty-ico');
+    ic.style.margin = '0 auto 10px';
+    ic.append(iconEl('checkCircle', 22));
+    emptyEl.append(ic, create('strong', 'All caught up!'), create('p', 'Live inbox replies, search discoveries, and quota alerts will appear here.', 'small'));
+    body.append(emptyEl);
+  }
+  pop.replaceChildren(head, body);
+}
+
+/* ---------------- EVENT WIRING & NAVIGATION ---------------- */
+if ($('#header-persona-select')) {
+  $('#header-persona-select').onchange = e => {
+    switchActivePersona(e.target.value, { keepAddedTools: false });
+  };
+}
+$('#header-settings-btn').onclick = () => { setNotificationsOpen(false); location.hash = '#settings'; };
+$('#header-avatar-btn').onclick = () => { setNotificationsOpen(false); location.hash = '#profile'; };
+$('#header-bell-btn').onclick = e => {
+  e.stopPropagation();
+  const pop = $('#notif-popover');
+  setNotificationsOpen(pop ? pop.hidden : false);
+};
+document.addEventListener('click', e => {
+  const wrap = document.querySelector('.notif-wrap');
+  const pop = $('#notif-popover');
+  if (pop && !pop.hidden && wrap && !wrap.contains(e.target)) setNotificationsOpen(false);
+});
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape') setNotificationsOpen(false);
+});
+$('#global-search').oninput = e => {
+  const q = e.target.value.trim();
+  if ($('#filter-query')) $('#filter-query').value = q;
+  if (q && location.hash !== '#leads') location.hash = '#leads';
+  renderLeads();
+};
+
+for (const chip of document.querySelectorAll('.chip-pill')) {
+  chip.onclick = () => {
+    $('#industry-input').value = chip.dataset.industry || '';
+    $('#city-input').focus();
+  };
+}
+
+function stopActiveSearch() {
+  searchGeneration++;
+  if (searchController) { searchController.abort(); searchController = null; }
+  streamActive = false;
+  activeWorkers = 0;
+  for (const item of results) { item.scanning = false; item.scanned = true; }
+  const submitBtn = $('#search-submit-btn');
+  if (submitBtn) submitBtn.disabled = false;
+  if (results.length) {
+    scheduleAutoPersist(true);
+    scheduleDiscoveryPersist(true);
+    report(`Stopped scraping — kept all ${results.length} discovered business${results.length === 1 ? '' : 'es'} in Saved Leads.`);
+  }
+  renderResults();
+  updateScrapeBanner();
+}
+
+$('#stop-search').onclick = stopActiveSearch;
+if ($('#banner-stop-search')) {
+  $('#banner-stop-search').onclick = stopActiveSearch;
+}
+if ($('#autocomb-toggle')) {
+  $('#autocomb-toggle').onchange = e => {
+    settings.autoEnrichDiscovery = Boolean(e.target.checked);
+    scheduleAutoPersist(false);
+    if (e.target.checked && results.length) triggerEnrichmentWorkers(searchGeneration);
+  };
+}
+
+if ($('#clear-results')) {
+  $('#clear-results').onclick = clearSearchResults;
+}
+
+window.addEventListener('beforeunload', () => {
+  if (currentUser?.id && results.length) {
+    saveDiscoverySession();
+  }
+});
+
+function syncDiscoverModeUi() {
+  const isB2b = discoverMode === 'b2b';
+  for (const btn of document.querySelectorAll('#discover-mode-toggle .mode-pill')) {
+    btn.classList.toggle('active', btn.dataset.mode === discoverMode);
+  }
+  if ($('#discover-live-wrap')) $('#discover-live-wrap').hidden = isB2b;
+  if ($('#b2b-hero-copy')) $('#b2b-hero-copy').hidden = !isB2b;
+  if ($('#inspect-url')) $('#inspect-url').hidden = isB2b;
+  if ($('#b2b-builder-panel')) $('#b2b-builder-panel').hidden = !isB2b;
+  const resultsPanel = document.querySelector('#discover .results-panel');
+  if (resultsPanel) resultsPanel.hidden = isB2b;
+  if (isB2b) renderB2bBuilderPanel();
+}
+
+function renderPlaybookStrip() {
+  const strip = $('#leadgen-playbook-strip');
+  if (!strip) return;
+  const cards = STARTER_LEADGEN_TIPS.map(tip => {
+    const c = create('article', '', 'playbook-card');
+    const body = create('div', '', 'stack');
+    body.style.gap = '4px';
+    body.append(create('h3', tip.title), create('p', tip.summary));
+    const act = button(tip.ctaLabel + ' →', () => {
+      if (tip.targetAction === 'b2b_db') {
+        discoverMode = 'b2b';
+        syncDiscoverModeUi();
+      } else if (tip.targetAction === 'sequences') {
+        campaignView = 'sequences';
+        location.hash = '#broadcast';
+      } else {
+        campaignView = 'playbook';
+        location.hash = '#broadcast';
+      }
+    }, 'btn-soft');
+    act.style.alignSelf = 'flex-start';
+    c.append(body, act);
+    return c;
+  });
+  strip.replaceChildren(...cards);
+}
+
+async function runB2bDatabaseSearch(filters = {}) {
+  if (b2bLoading) return;
+  b2bLoading = true;
+  renderB2bBuilderPanel();
+  try {
+    const res = await api('/api/b2b/search', filters);
+    b2bResults = Array.isArray(res.items) ? res.items : [];
+    b2bTotalIndexed = Number(res.totalIndexed) || 0;
+    b2bSelectedIds.clear();
+  } catch (err) {
+    report(err.message, true);
+  } finally {
+    b2bLoading = false;
+    renderB2bBuilderPanel();
+  }
+}
+
+function renderB2bBuilderPanel() {
+  const panel = $('#b2b-builder-panel');
+  if (!panel) return;
+
+  const head = create('div', '', 'heading');
+  head.style.margin = '0';
+  head.append(
+    create('h2', `List Builder — B2B Contact & Tech Index (${b2bTotalIndexed || 'Auto-Indexed'} Companies)`),
+    create('span', `Plan Cap: ${getActiveTier().level >= 5 ? 'Unlimited' : ({ 1: 15, 2: 100, 3: 500, 4: 2500 }[getActiveTier().level] || 15)} records / query`, 'pill')
+  );
+
+  const form = create('form', '', 'stack');
+  const fGrid = create('div', '', 'b2b-filter-grid');
+  const fQuery = field('Company, Domain or Role', 'q', panel.dataset.q || '', { placeholder: 'e.g. dental, glow, founder' });
+  const fInd = field('Industry', 'ind', panel.dataset.ind || '', { placeholder: 'e.g. Skincare, Dentists' });
+  const fCity = field('City or Country', 'city', panel.dataset.city || '', { placeholder: 'e.g. New York, Lagos, London' });
+  const fTech = field('Installed Tech Stack', 'tech', panel.dataset.tech || '', { placeholder: 'e.g. Shopify, Klaviyo, WordPress' });
+  fGrid.append(fQuery, fInd, fCity, fTech);
+
+  const checksRow = create('div', '', 'b2b-checks-row');
+  const leftChecks = create('div', '', 'actions');
+  const mkCheck = (lbl, key) => {
+    const l = create('label', '', 'b2b-check');
+    const c = create('input');
+    c.type = 'checkbox';
+    c.checked = panel.dataset[key] === '1';
+    l.append(c, document.createTextNode(lbl));
+    return { wrap: l, input: c };
+  };
+  const chkVer = mkCheck('Verified / Active Email Only', 'ver');
+  const chkPhone = mkCheck('Has Direct Phone', 'ph');
+  const chkIntent = mkCheck('Buyer-Intent Surge (40+)', 'int');
+  const minScoreSel = create('select', '', 'inline-select');
+  minScoreSel.append(new Option('Min AI Score: Any', '0'), new Option('AI Score 50+ (Qualified)', '50'), new Option('AI Score 68+ (Warm)', '68'), new Option('AI Score 82+ (Hot A+)', '82'));
+  minScoreSel.value = panel.dataset.minScore || '0';
+  leftChecks.append(chkVer.wrap, chkPhone.wrap, chkIntent.wrap, minScoreSel);
+
+  const searchDbBtn = btnWithIcon('search', b2bLoading ? 'Searching B2B Index…' : 'Search B2B Database', null);
+  searchDbBtn.type = 'submit';
+  searchDbBtn.disabled = b2bLoading;
+  checksRow.append(leftChecks, searchDbBtn);
+
+  form.append(fGrid, checksRow);
+  form.onsubmit = e => {
+    e.preventDefault();
+    panel.dataset.q = fQuery.lastChild.value.trim();
+    panel.dataset.ind = fInd.lastChild.value.trim();
+    panel.dataset.city = fCity.lastChild.value.trim();
+    panel.dataset.tech = fTech.lastChild.value.trim();
+    panel.dataset.ver = chkVer.input.checked ? '1' : '';
+    panel.dataset.ph = chkPhone.input.checked ? '1' : '';
+    panel.dataset.int = chkIntent.input.checked ? '1' : '';
+    panel.dataset.minScore = minScoreSel.value;
+    runB2bDatabaseSearch({
+      query: panel.dataset.q,
+      industry: panel.dataset.ind,
+      city: panel.dataset.city,
+      tech: panel.dataset.tech,
+      verifiedOnly: chkVer.input.checked,
+      hasPhone: chkPhone.input.checked,
+      intentOnly: chkIntent.input.checked,
+      minScore: Number(minScoreSel.value) || 0
+    });
+  };
+
+  const resultsBox = create('div', '', 'stack');
+  if (b2bResults.length) {
+    const bulkBar = create('div', '', 'promo-redeem-bar');
+    const folderIn = create('input');
+    folderIn.placeholder = 'Target List / Folder name…';
+    folderIn.value = panel.dataset.ind ? `B2B List · ${panel.dataset.ind}` : 'B2B Targeted List';
+    folderIn.style.maxWidth = '240px';
+    const saveListBtn = btnWithIcon('plus', `Add ${b2bSelectedIds.size || b2bResults.length} to List & Open Sequences`, () => {
+      const chosen = b2bSelectedIds.size ? b2bResults.filter(r => b2bSelectedIds.has(r.id)) : b2bResults;
+      const folder = folderIn.value.trim() || 'B2B Targeted List';
+      let added = 0;
+      for (const item of chosen) {
+        if (upsertLeadIntoFolder({ ...item, savedAt: Date.now(), threads: [] }, folder)) added++;
+      }
+      persist();
+      selectedLeadFolder = folder;
+      report(`Saved ${chosen.length} B2B contacts into folder "${folder}"!`);
+      location.hash = '#leads';
+    });
+    bulkBar.append(create('strong', `${b2bResults.length} matching B2B companies ready for list building`), folderIn, saveListBtn);
+    resultsBox.append(bulkBar);
+
+    const tWrap = create('div', '', 'data-table-wrap');
+    const tbl = create('table', '', 'data-table');
+    tbl.innerHTML = '<thead><tr><th>Select</th><th>Company &amp; Role</th><th>AI Score &amp; Intent</th><th>Tech Stack</th><th>Verified Contact</th><th>Action</th></tr></thead>';
+    const tb = create('tbody');
+    for (const item of b2bResults.slice(0, 60)) {
+      const tr = create('tr');
+      const tdChk = create('td');
+      const cb = create('input');
+      cb.type = 'checkbox';
+      cb.checked = b2bSelectedIds.has(item.id);
+      cb.onchange = () => {
+        if (cb.checked) b2bSelectedIds.add(item.id);
+        else b2bSelectedIds.delete(item.id);
+      };
+      tdChk.append(cb);
+
+      const tdCo = create('td');
+      tdCo.append(
+        create('strong', item.name),
+        create('div', [item.industry, item.city, item.roleTitle].filter(Boolean).join(' · ') || 'Indexed Business', 'small')
+      );
+
+      const tdSc = create('td');
+      const { pill } = makeLeadScorePill(item);
+      const scGroup = create('div', '', 'actions');
+      scGroup.append(pill);
+      if (item.aiScore?.intent?.surgeLevel !== 'Baseline') {
+        scGroup.append(create('span', item.aiScore.intent.surgeLevel, 'intent-pill'));
+      }
+      tdSc.append(scGroup);
+
+      const tdTech = create('td', [item.platform !== 'Custom / Website' ? item.platform : '', ...(item.techStack || []).slice(0, 3)].filter(Boolean).join(', ') || '—');
+
+      const tdCon = create('td');
+      tdCon.append(
+        create('div', item.email || 'No email'),
+        create('small', [item.emailStatus === 'verified_active' ? 'Reply-Verified' : item.mxValid ? 'MX Valid' : '', item.phone].filter(Boolean).join(' · '))
+      );
+
+      const tdAct = create('td');
+      tdAct.append(button('Save & Open', () => openBusinessPage(item), 'btn-soft'));
+      tr.append(tdChk, tdCo, tdSc, tdTech, tdCon, tdAct);
+      tb.append(tr);
+    }
+    tbl.append(tb);
+    tWrap.append(tbl);
+    resultsBox.append(tWrap);
+  } else if (!panel.dataset.autoLoaded && currentUser) {
+    panel.dataset.autoLoaded = '1';
+    runB2bDatabaseSearch({});
+  } else if (!b2bLoading) {
+    resultsBox.append(empty('database', 'No matching B2B companies', 'Broaden your filters or run a Live Web Omnichannel search to index new businesses automatically.'));
+  }
+
+  panel.replaceChildren(head, form, resultsBox);
+}
+
+function initDiscoverControls() {
+  const modeToggle = $('#discover-mode-toggle');
+  if (modeToggle && !modeToggle.dataset.wired) {
+    modeToggle.dataset.wired = '1';
+    for (const btn of modeToggle.querySelectorAll('.mode-pill')) {
+      btn.onclick = () => {
+        discoverMode = btn.dataset.mode || 'live';
+        syncDiscoverModeUi();
+      };
+    }
+  }
+  renderPlaybookStrip();
+  renderDiscoverMetaBar();
+  syncDiscoverModeUi();
+}
+
+function renderDiscoverMetaBar() {
+  const activeTier = getActiveTier();
+  const tierLevel = getUserTierLevel();
+  const maxPages = activeTier.maxSearchPages || 8;
+  const rankSelect = $('#rank-mode');
+  if (rankSelect) {
+    for (const opt of rankSelect.options) {
+      if (opt.value === 'all') {
+        opt.textContent = tierLevel >= 5
+          ? `All Channels & Ranks (Pages 1–25+ · ${activeTier.label})`
+          : `All Channels & Ranks (Pages 1–${maxPages} · ${activeTier.label})`;
+        opt.hidden = false;
+        opt.disabled = false;
+      } else {
+        const reqLvl = Number(opt.dataset.minTier) || 1;
+        const allowed = tierLevel >= reqLvl;
+        opt.hidden = !allowed;
+        opt.disabled = !allowed;
+      }
+    }
+    const selectedOpt = rankSelect.selectedOptions?.[0];
+    if (selectedOpt && (selectedOpt.hidden || selectedOpt.disabled)) {
+      rankSelect.value = 'all';
+    }
+  }
+
+  const bar = $('#discover-meta-bar');
+  if (!bar) return;
+  const usage = currentUser?.usage || {};
+  const advUsed = Number(usage.advancedSearchesToday) || 0;
+  const advLimit = tierLevel >= 4 ? null : (typeof usage.dailyAdvancedSearchLimit === 'number' ? usage.dailyAdvancedSearchLimit : (tierLevel === 3 ? 1 : 0));
+
+  const leftPill = create('span', '', 'discover-meta-pill');
+  leftPill.append(
+    iconEl('sparkles', 13),
+    document.createTextNode(`Page Depth: 1–${tierLevel >= 5 ? '25+ Full' : maxPages} · Auto-Comb: ${settings.autoEnrichDiscovery ? 'ON' : 'OFF'} · `)
+  );
+  const cfgBtn = create('button', 'Toggle in Settings →', 'discover-meta-link');
+  cfgBtn.type = 'button';
+  cfgBtn.onclick = () => {
+    settingsTab = 'data';
+    location.hash = '#settings';
+  };
+  leftPill.append(cfgBtn);
+
+  const rightPill = create('span', '', 'discover-meta-pill');
+  if (tierLevel === 1) {
+    rightPill.textContent = 'Active on Basic: Local Maps & Multi-Engine Web (Pages 1–8)';
+  } else if (tierLevel === 2) {
+    rightPill.textContent = 'Active on Silver: Local Maps & Low-Rank Web (Pages 1–11)';
+  } else if (tierLevel === 3) {
+    const left = Math.max(0, (advLimit ?? 1) - advUsed);
+    rightPill.textContent = left > 0
+      ? `Active on Gold: Pages 1–15 + All Omnichannel Engines (${left}/${advLimit ?? 1} Omnichannel run ready today)`
+      : 'Active on Gold: Pages 1–15 + Weak-SEO (1/1 Omnichannel bonus used today — resets 00:00 UTC)';
+  } else if (tierLevel === 4) {
+    rightPill.textContent = 'Premium (Agency): All Channels Active (Pages 1–19 + State Sweep + Unlimited Stores, Directories, crt.sh, Hiring & Reddit)';
+  } else {
+    rightPill.textContent = 'Diamond: Maximum All-in-One Sweep Active (Pages 1–25+ + Suburbs/OSM + Unlimited Stores, Directories, crt.sh, Hiring & Reddit)';
+  }
+  bar.replaceChildren(leftPill, rightPill);
+}
+
+function normalizeClientDomainKey(urlStr = '') {
+  if (!urlStr) return '';
+  try {
+    const u = new URL(/^https?:\/\//i.test(urlStr) ? urlStr : 'https://' + urlStr);
+    return u.hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+$('#search').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector('#search-submit-btn') || form.querySelector('button[type="submit"]');
+  const formData = new FormData(form);
+  const chosenMode = String(formData.get('rankMode') || 'all');
+  const industryVal = String(formData.get('industry') || '').trim();
+  const nonStopEnabled = $('#nonstop-toggle') ? Boolean($('#nonstop-toggle').checked) : true;
+
+  if (searchController) searchController.abort();
+  searchController = new AbortController();
+  const generation = ++searchGeneration;
+  const countryVal = String(formData.get('country') || '').trim();
+  const stateOrCityVal = String(formData.get('city') || '').trim() || 'Online';
+  const cityVal = countryVal && !/^(online|global)/i.test(countryVal) && !stateOrCityVal.toLowerCase().includes(countryVal.toLowerCase())
+    ? `${stateOrCityVal}, ${countryVal}`
+    : stateOrCityVal;
+  const previousResults = results.slice();
+  const previousFolder = activeSearchFolder;
+  const previousPage = resultsPage;
+  activeSearchFolder = buildSearchFolderName(industryVal, cityVal, chosenMode, 'all', '');
+  activeWorkers = 0; results = []; resultsPage = 1; streamActive = true;
+  discoverTelemetry = {
+    queriesGenerated: 0, providersUsed: [], websitesDiscovered: 0,
+    websitesInspected: 0, platformsDetected: 0, businessesVerified: 0,
+    duplicatesRemoved: 0, errorsSkipped: 0
+  };
+  renderDiscoverTelemetryStrip();
+  currentScrapeStep = getUserTierLevel() >= 3
+    ? 'Launching Non-Stop 35s Multi-Stage Relay across all unlocked channels…'
+    : 'Connecting to Non-Stop Multi-Stage Local & Web relay…';
+  submit.disabled = true; report(); updateScrapeBanner();
+  $('#save-all').hidden = true;
+  if ($('#clear-results')) $('#clear-results').hidden = true;
+  $('#results-pagination').hidden = true;
+  $('#results-count').textContent = '';
+  $('#results').replaceChildren(empty(
+    'search',
+    currentScrapeStep,
+    'Runs in healthy 35-second auto-continuing relays with zero timeouts until every channel finishes or you click Stop Scraping.'
+  ));
+
+  let autoSavedCount = 0;
+  let currentStage = 0;
+  let totalStages = 1;
+  let relayToken = '';
+  let chunkNumber = 1;
+  let unexpectedDropRetries = 0;
+  const seenIdsSet = new Set();
+  const seenDomainsSet = new Set();
+
+  try {
+    while (generation === searchGeneration) {
+      const response = await fetch('/api/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          stream: '1',
+          industry: industryVal,
+          country: countryVal,
+          state: stateOrCityVal,
+          city: cityVal,
+          rankMode: chosenMode,
+          sourceType: 'all',
+          nonStop: nonStopEnabled,
+          stage: currentStage,
+          relayToken,
+          totalFoundSoFar: results.length,
+          seenIds: [...seenIdsSet],
+          seenDomains: [...seenDomainsSet]
+        }),
+        signal: searchController.signal
+      });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || 'Search failed.');
+      }
+      if (currentStage === 0 && currentUser?.usage) {
+        currentUser.usage.searchesToday = (currentUser.usage.searchesToday || 0) + 1;
+        renderDiscoverMetaBar();
+        renderProfile();
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let chunkDisposition = ''; // 'continue' | 'done' | 'limit'
+      let lastCompletedStage = currentStage - 1;
+
+      const processNdjsonLine = line => {
+        if (!line.trim()) return;
+        let msg; try { msg = JSON.parse(line); } catch { return; }
+        if (msg.type === 'heartbeat') return;
+        if (msg.type === 'meta') {
+          if (msg.relayToken) relayToken = msg.relayToken;
+          if (msg.totalStages) totalStages = msg.totalStages;
+          if (msg.omnichannelCharged && currentStage === 0 && currentUser?.usage) {
+            currentUser.usage.advancedSearchesToday = (currentUser.usage.advancedSearchesToday || 0) + 1;
+            renderDiscoverMetaBar();
+            renderProfile();
+          }
+        } else if (msg.type === 'status') {
+          const relayBadge = chunkNumber > 1 ? `Relay #${chunkNumber} · ` : '';
+          currentScrapeStep = `${relayBadge}${msg.message}`;
+          updateScrapeBanner();
+        } else if (msg.type === 'stage_done') {
+          if (typeof msg.completedStage === 'number') lastCompletedStage = msg.completedStage;
+          if (msg.relayToken) relayToken = msg.relayToken;
+          if (msg.totalStages) totalStages = msg.totalStages;
+          unexpectedDropRetries = 0;
+        } else if (msg.type === 'telemetry' && msg.telemetry) {
+          discoverTelemetry = msg.telemetry;
+          renderDiscoverTelemetryStrip();
+        } else if (msg.type === 'business_update' && msg.item) {
+          const idx = results.findIndex(x => x.id === msg.item.id || (x.website && x.website === msg.item.website));
+          if (idx >= 0) {
+            results[idx] = { ...results[idx], ...msg.item };
+            renderResults();
+          }
+        } else if (msg.type === 'business' && msg.item) {
+          seenIdsSet.add(msg.item.id);
+          const dKey = normalizeClientDomainKey(msg.item.website);
+          if (dKey && !msg.item.redditMeta) seenDomainsSet.add(dKey);
+          if (!results.some(x => x.id === msg.item.id)) {
+            msg.item.folder = activeSearchFolder;
+            results.push(msg.item);
+            if (upsertLeadIntoFolder(msg.item, activeSearchFolder)) autoSavedCount++;
+            scheduleAutoPersist(false);
+            scheduleDiscoveryPersist(false);
+            renderResults();
+            updateScrapeBanner();
+            triggerEnrichmentWorkers(generation);
+          }
+        } else if (msg.type === 'continue') {
+          chunkDisposition = 'continue';
+          currentStage = Number(msg.nextStage) || (lastCompletedStage + 1);
+          if (msg.relayToken) relayToken = msg.relayToken;
+          if (msg.totalStages) totalStages = msg.totalStages;
+        } else if (msg.type === 'done') {
+          chunkDisposition = 'done';
+        } else if (msg.type === 'limit') {
+          chunkDisposition = 'limit';
+          pushNotification({
+            icon: 'barChart',
+            tone: 'warn',
+            title: 'Search result limit reached',
+            sub: msg.message || 'Your daily search result allowance was reached.',
+            targetHash: '#profile'
+          });
+          report(msg.message || 'Daily search result limit reached.', true);
+        } else if (msg.type === 'error') {
+          throw new Error(msg.error);
+        }
+      };
+
+      while (generation === searchGeneration) {
+        const { value, done } = await reader.read();
+        if (done) {
+          if (buffer.trim()) processNdjsonLine(buffer);
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          processNdjsonLine(line);
+        }
+      }
+
+      if (generation !== searchGeneration) break;
+
+      if (chunkDisposition === 'continue' && currentStage < totalStages && relayToken) {
+        chunkNumber++;
+        currentScrapeStep = `35s Relay Handoff → Continuing Chunk #${chunkNumber} at Stage ${currentStage + 1}/${totalStages} (${results.length} businesses saved so far)…`;
+        updateScrapeBanner();
+        continue;
+      }
+
+      // Unexpected proxy/network drop recovery: if stream closed without 'done'/'limit'/'continue', auto-resume!
+      if (!chunkDisposition && relayToken && (lastCompletedStage + 1) < totalStages && unexpectedDropRetries < 3) {
+        unexpectedDropRetries++;
+        currentStage = Math.max(currentStage, lastCompletedStage + 1);
+        chunkNumber++;
+        currentScrapeStep = `Refreshing stream connection → Auto-resuming at Stage ${currentStage + 1}/${totalStages} (${results.length} saved)…`;
+        updateScrapeBanner();
+        await new Promise(r => setTimeout(r, 400));
+        continue;
+      }
+
+      break;
+    }
+
+    if (generation === searchGeneration && !results.length) {
+      saveDiscoverySession();
+      $('#results').replaceChildren(empty('search', 'No matching businesses', 'Try a nearby city or another industry.'));
+    } else if (generation === searchGeneration && results.length) {
+      scheduleAutoPersist(true);
+      scheduleDiscoveryPersist(true);
+      triggerEnrichmentWorkers(generation);
+      const shopifyFound = results.filter(r => r.platform === 'Shopify').length;
+      pushNotification({
+        icon: 'search',
+        tone: '',
+        title: `Discovered ${results.length} business${results.length === 1 ? '' : 'es'}`,
+        sub: `Folder "${activeSearchFolder}"${shopifyFound ? ` · ${shopifyFound} Shopify` : ''} — click to open folder`,
+        targetHash: '#leads',
+        folder: activeSearchFolder
+      });
+      report(`Saved ${results.length} business${results.length === 1 ? '' : 'es'} into folder "${activeSearchFolder}" in Saved Leads.`);
+    }
+  } catch (error) {
+    if (error.name !== 'AbortError') {
+      if (/limit|quota/i.test(error.message)) {
+        pushNotification({
+          icon: 'barChart',
+          tone: 'warn',
+          title: 'Daily search limit reached',
+          sub: error.message,
+          targetHash: '#profile'
+        });
+      }
+      if (!results.length && previousResults.length) {
+        results = previousResults;
+        activeSearchFolder = previousFolder;
+        resultsPage = previousPage;
+        renderResults();
+        updateScrapeBanner();
+        report(error.message, true);
+      } else if (!results.length) {
+        $('#results').replaceChildren(empty('search', 'Search unavailable', error.message));
+      } else {
+        scheduleAutoPersist(true);
+        scheduleDiscoveryPersist(true);
+        report(`${error.message} — kept all ${results.length} discovered businesses.`, true);
+      }
+    }
+  } finally {
+    if (generation === searchGeneration) {
+      streamActive = false; searchController = null;
+      if (autoSavedCount > 0) scheduleAutoPersist(true);
+      if (results.length > 0) scheduleDiscoveryPersist(true);
+      updateScrapeBanner();
+    }
+    submit.disabled = false;
+  }
+};
+
+$('#inspect-url').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector('button');
+  const formData = new FormData(form);
+  let rawUrl = (formData.get('website') || '').trim();
+  const cityVal = (formData.get('city') || '').trim();
+  if (!rawUrl) return;
+  if (!/^https?:\/\//i.test(rawUrl)) rawUrl = 'https://' + rawUrl;
+  submit.disabled = true; submit.textContent = 'Combing URL…'; report();
+  try {
+    const enriched = await api('/api/enrich', { website: rawUrl });
+    const parsedHost = new URL(enriched.website || rawUrl).hostname.replace(/^www\./, '');
+    const newItem = {
+      id: crypto.randomUUID(), savedAt: Date.now(),
+      folder: 'Direct URL · ' + (cityVal || 'Online'),
+      name: enriched.brandName || parsedHost,
+      industry: enriched.platform === 'Shopify' ? 'Shopify Store' : (enriched.platform || 'Online Business'),
+      city: cityVal || 'Online', address: '', website: enriched.website || rawUrl,
+      phone: '', email: enriched.email || '', source: enriched.website || rawUrl,
+      about: [enriched.platform, enriched.shopifyMeta?.themeName && `Theme: ${enriched.shopifyMeta.themeName}`].filter(Boolean).join(' · '),
+      scanned: true, threads: []
+    };
+    applyEnrichmentToItem(newItem, enriched);
+    form.reset();
+    openBusinessPage(newItem);
+    pushNotification({
+      icon: 'sparkles',
+      tone: 'blue',
+      title: `Combed ${newItem.name}`,
+      sub: `${newItem.platform || 'Website'}${newItem.email ? ` · Found ${newItem.email}` : ' · Dossier ready'}`,
+      targetHash: '#business'
+    });
+    report(`Combed ${newItem.name} (${newItem.platform || 'Website'}) and opened its dossier.`);
+  } catch (error) { report(error.message, true); }
+  finally {
+    submit.disabled = false;
+    submit.replaceChildren(iconEl('sparkles', 15), document.createTextNode('Comb URL & Open Dossier'));
+  }
+};
+
+$('#save-all').onclick = () => {
+  let added = 0;
+  for (const item of getVisibleSearchResults()) {
+    if (!duplicate(item)) {
+      const copy = { ...item, savedAt: Date.now(), threads: [] };
+      delete copy.scanning; delete copy.scanned;
+      leads.unshift(copy); added++;
+    }
+  }
+  if (added) { persist(); renderResults(); report(`Saved ${added} business(es) to your leads.`); }
+};
+
+$('#results-filter').onchange = () => {
+  resultsPage = 1;
+  renderResults();
+  scheduleDiscoveryPersist(true);
+};
+for (const sel of ['#results-platform-filter', '#results-confidence-filter', '#results-contact-filter']) {
+  const el = $(sel);
+  if (el) el.onchange = () => {
+    resultsPage = 1;
+    renderResults();
+  };
+}
+
+function setMobileNav(open) {
+  document.body.classList.toggle('nav-open', open);
+  const toggleBtn = $('#menu-toggle');
+  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(open));
+}
+
+function buildAdminTrendChartSvg(series = [], metricKey = 'searches', label = 'Searches') {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 680 200');
+  svg.setAttribute('class', 'admin-chart-svg');
+
+  const vals = series.map(s => Number(s[metricKey]) || 0);
+  const maxVal = Math.max(1, ...vals);
+  const padLeft = 40;
+  const padRight = 14;
+  const padTop = 18;
+  const padBot = 30;
+  const w = 680 - padLeft - padRight;
+  const h = 200 - padTop - padBot;
+
+  for (let i = 0; i <= 3; i++) {
+    const y = padTop + (h * i) / 3;
+    const line = document.createElementNS(ns, 'line');
+    line.setAttribute('x1', String(padLeft));
+    line.setAttribute('x2', String(680 - padRight));
+    line.setAttribute('y1', String(y));
+    line.setAttribute('y2', String(y));
+    line.setAttribute('stroke', '#e8f0ed');
+    line.setAttribute('stroke-dasharray', '3,3');
+    svg.append(line);
+
+    const tickVal = Math.round(maxVal * (1 - i / 3));
+    const txt = document.createElementNS(ns, 'text');
+    txt.setAttribute('x', String(padLeft - 6));
+    txt.setAttribute('y', String(y + 4));
+    txt.setAttribute('text-anchor', 'end');
+    txt.setAttribute('fill', '#6b7280');
+    txt.setAttribute('font-size', '10.5');
+    txt.textContent = metricKey === 'revenueUsd' ? `$${tickVal}` : String(tickVal);
+    svg.append(txt);
+  }
+
+  const count = Math.max(1, series.length);
+  const slotW = w / count;
+  const barW = Math.min(28, Math.max(10, slotW * 0.58));
+
+  series.forEach((pt, idx) => {
+    const val = Number(pt[metricKey]) || 0;
+    const barH = Math.max(val > 0 ? 4 : 1.5, (val / maxVal) * h);
+    const x = padLeft + idx * slotW + (slotW - barW) / 2;
+    const y = padTop + h - barH;
+
+    const rect = document.createElementNS(ns, 'rect');
+    rect.setAttribute('x', String(x));
+    rect.setAttribute('y', String(y));
+    rect.setAttribute('width', String(barW));
+    rect.setAttribute('height', String(barH));
+    rect.setAttribute('rx', '5');
+    rect.setAttribute('fill', idx === series.length - 1 ? '#059669' : '#34d399');
+    const titleEl = document.createElementNS(ns, 'title');
+    titleEl.textContent = `${pt.date}: ${metricKey === 'revenueUsd' ? '$' + val : val} ${label}`;
+    rect.append(titleEl);
+    svg.append(rect);
+
+    if (idx % 2 === 0 || idx === series.length - 1) {
+      const lbl = document.createElementNS(ns, 'text');
+      lbl.setAttribute('x', String(x + barW / 2));
+      lbl.setAttribute('y', String(200 - 10));
+      lbl.setAttribute('text-anchor', 'middle');
+      lbl.setAttribute('fill', '#6b7280');
+      lbl.setAttribute('font-size', '10');
+      lbl.textContent = String(pt.date || '').slice(5);
+      svg.append(lbl);
+    }
+  });
+  return svg;
+}
+
+function exportAdminUsersCsv(users = []) {
+  const headers = ['ID', 'Name', 'Email', 'Tier', 'BillingType', 'MonthlyUSD', 'Status', 'SearchesToday', 'LeadsToday', 'EmailsToday', 'SavedLeads', 'OutreachSent', 'GmailConnected', 'Persona', 'CreatedAt'];
+  const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [
+    headers.join(','),
+    ...users.map(u => [
+      u.id, u.name, u.email, u.tier, u.billingType, u.monthlyUsd, u.status,
+      u.searchesToday, u.resultsToday, u.emailsToday, u.leadsCount, u.outreachSentCount,
+      u.gmailConnected ? u.gmailMailbox : 'No', u.persona, u.createdAt || ''
+    ].map(esc).join(','))
+  ];
+  const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `jobhunta-users-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+
+function openAdminUserInspector(u) {
+  const form = create('form', '', 'stack');
+
+  const summary = create('div', '', 'surface card-pad');
+  summary.style.background = '#f3faf7';
+  summary.append(
+    create('strong', `${u.name || 'Unnamed User'} (${u.email})`),
+    create('div', `Joined: ${u.createdAt ? new Date(u.createdAt).toLocaleDateString() : '—'} · Saved Leads: ${u.leadsCount} · Outreach Sent: ${u.outreachSentCount} · Gmail: ${u.gmailConnected ? u.gmailMailbox : 'Not connected'}`, 'small')
+  );
+
+  const row1 = create('div', '', 'grid-2');
+  const tierWrap = create('label', 'Subscription Plan');
+  const tierSel = create('select');
+  for (const t of getDynamicTierList()) {
+    const opt = new Option(`${t.displayLabel} (${t.price})`, t.key);
+    if (t.key === u.tier) opt.selected = true;
+    tierSel.append(opt);
+  }
+  tierWrap.append(tierSel);
+
+  const billWrap = create('label', 'Billing Classification');
+  const billSel = create('select');
+  for (const [val, lbl] of [['paid', 'Paid Subscriber (Counts in MRR)'], ['trial', 'Timed VIP Trial'], ['comped', 'Comped / Partner VIP'], ['free', 'Free Tier']]) {
+    const opt = new Option(lbl, val);
+    if (val === u.billingType) opt.selected = true;
+    billSel.append(opt);
+  }
+  billWrap.append(billSel);
+  row1.append(tierWrap, billWrap);
+
+  const row2 = create('div', '', 'grid-2');
+  const trialDaysF = field('Trial Days (if Timed Trial)', 'trialDays', u.trialEndsAt ? Math.max(1, Math.ceil((Date.parse(u.trialEndsAt) - Date.now()) / 86400000)) : 7, { type: 'number', min: 0, max: 365 });
+  const pricePaidF = field('Monthly Price Paid USD ($)', 'monthlyPricePaid', u.monthlyUsd ?? '', { type: 'number', min: 0, max: 9999 });
+  row2.append(trialDaysF, pricePaidF);
+
+  const row3 = create('div', '', 'grid-3');
+  const bSearch = field('Bonus Searches / day', 'bonusSearches', u.bonusSearches || 0, { type: 'number', min: 0, max: 5000 });
+  const bLeads = field('Bonus Leads / day', 'bonusResults', u.bonusResults || 0, { type: 'number', min: 0, max: 20000 });
+  const bEmails = field('Bonus Emails / day', 'bonusEmails', u.bonusEmails || 0, { type: 'number', min: 0, max: 10000 });
+  row3.append(bSearch, bLeads, bEmails);
+
+  const row4 = create('div', '', 'grid-2');
+  const statusWrap = create('label', 'Account Status');
+  const statusSel = create('select');
+  statusSel.append(new Option('Active', 'active'), new Option('Suspended (Blocks Access)', 'suspended'));
+  statusSel.value = u.status || 'active';
+  statusWrap.append(statusSel);
+  const pwdF = field('Set Temporary Password (Optional)', 'newPassword', '', { placeholder: 'Leave blank to keep unchanged' });
+  row4.append(statusWrap, pwdF);
+
+  const notesF = field('Admin CRM Notes', 'notes', u.notes || '', { placeholder: 'Internal billing or support notes…' });
+
+  const acts = create('div', '', 'actions');
+  const saveBtn = btnWithIcon('check', 'Save User Changes', null);
+  saveBtn.type = 'submit';
+  const resetQuotaBtn = btnWithIcon('refresh', 'Reset Today Quotas', async () => {
+    try {
+      await api('/api/admin/reset-quota', { userId: u.id });
+      report(`Reset daily quotas for ${u.email}.`);
+      dialog.close();
+      renderAdminPanel(true);
+    } catch (err) { report(err.message, true); }
+  }, 'btn-soft');
+
+  const delBtn = button('Delete User', async () => {
+    if (!confirm(`Permanently delete ${u.email} and all their saved leads? This cannot be undone.`)) return;
+    try {
+      await api('/api/admin/delete-user', { userId: u.id });
+      report(`Deleted account ${u.email}.`);
+      dialog.close();
+      renderAdminPanel(true);
+    } catch (err) { report(err.message, true); }
+  }, 'danger');
+
+  acts.append(saveBtn, resetQuotaBtn, ...(u.email === 'admin@jobhunta.com' ? [] : [delBtn]));
+  form.append(summary, row1, row2, row3, row4, notesF, acts);
+
+  form.onsubmit = async e => {
+    e.preventDefault();
+    saveBtn.disabled = true;
+    try {
+      await api('/api/admin/user-update', {
+        userId: u.id,
+        tier: tierSel.value,
+        billingType: billSel.value,
+        trialDays: Number(trialDaysF.lastChild.value) || 0,
+        monthlyPricePaid: pricePaidF.lastChild.value === '' ? '' : Number(pricePaidF.lastChild.value),
+        bonusSearches: Number(bSearch.lastChild.value) || 0,
+        bonusResults: Number(bLeads.lastChild.value) || 0,
+        bonusEmails: Number(bEmails.lastChild.value) || 0,
+        status: statusSel.value,
+        newPassword: pwdF.lastChild.value.trim(),
+        notes: notesF.lastChild.value.trim()
+      });
+      report(`Updated ${u.email} (${tierSel.value.toUpperCase()} · ${billSel.value}).`);
+      dialog.close();
+      renderAdminPanel(true);
+    } catch (err) {
+      report(err.message, true);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  };
+
+  show(`Manage User: ${u.name || u.email}`, form);
+}
+
+async function renderAdminPanel(forceFetch = false) {
+  const container = $('#admin-content');
+  if (!container) return;
+  if (!currentUser?.isAdmin) {
+    container.replaceChildren(empty('lock', 'Admin Access Restricted', 'Sign in with an authorized Super Admin account to access the Job Hunta cPanel.'));
+    return;
+  }
+
+  if ((forceFetch || !adminOverviewData) && !adminLoading) {
+    adminLoading = true;
+    if (!adminOverviewData) {
+      container.replaceChildren(empty('sparkles', 'Loading Admin cPanel…', 'Aggregating users, workspaces, live usage quotas, discovery channels, and monetization metrics.'));
+    }
+    try {
+      adminOverviewData = await api('/api/admin/overview');
+    } catch (err) {
+      adminLoading = false;
+      container.replaceChildren(empty('alertCircle', 'Could not load Admin cPanel', err.message));
+      return;
+    }
+    adminLoading = false;
+  }
+  const data = adminOverviewData;
+  if (!data) return;
+  const k = data.kpis || {};
+
+  // Hero Header
+  const hero = create('section', '', 'admin-hero');
+  const heroLeft = create('div');
+  heroLeft.append(
+    create('h1', 'Job Hunta — Admin cPanel'),
+    create('p', `Super Admin: ${currentUser.email} · Live Users: ${k.totalUsers || 0} · Net Paid MRR: $${(k.netPaidMrr || 0).toLocaleString()}/mo · Updated ${new Date(data.generatedAt).toLocaleTimeString()}`)
+  );
+  const heroActs = create('div', '', 'actions');
+  heroActs.append(
+    btnWithIcon('refresh', 'Refresh Live Data', () => renderAdminPanel(true), 'hero-btn-white', 15),
+    btnWithIcon('fileText', 'Export Users CSV', () => exportAdminUsersCsv(data.users || []), 'hero-btn-ghost', 15)
+  );
+  hero.append(heroLeft, heroActs);
+
+  // 5 Tabs
+  const tabsBar = create('div', '', 'admin-tabs');
+  const tabDefs = [
+    ['overview', 'barChart', 'Executive Overview'],
+    ['users', 'users', `Users & Plans (${(data.users || []).length})`],
+    ['usage', 'layers', 'Usage & Discovery Telemetry'],
+    ['monetization', 'crown', 'Monetization & Billing'],
+    ['system', 'shieldCheck', 'System, Broadcasts & Logs']
+  ];
+  for (const [id, ico, lbl] of tabDefs) {
+    const b = create('button', '', 'admin-tab' + (adminTab === id ? ' active' : ''));
+    b.type = 'button';
+    b.append(iconEl(ico, 16), document.createTextNode(lbl));
+    b.onclick = () => { adminTab = id; renderAdminPanel(false); };
+    tabsBar.append(b);
+  }
+
+  const body = create('div');
+
+  const makeKpi = (ico, val, label, sub, tone = '') => {
+    const c = create('article', '', 'surface kpi-card');
+    const ic = create('div', '', 'kpi-ico' + (tone ? ' ' + tone : ''));
+    ic.append(iconEl(ico, 22));
+    const foot = create('div', '', 'kpi-foot-row');
+    foot.append(create('small', label), create('span', sub, 'kpi-trend'));
+    c.append(ic, create('strong', String(val)), foot);
+    return c;
+  };
+
+  const makeBarList = (rows = [], color = 'var(--green)') => {
+    const wrap = create('div', '', 'admin-bar-list');
+    const max = Math.max(1, ...rows.map(r => r.count || 0));
+    for (const r of rows) {
+      const item = create('div', '', 'admin-bar-row');
+      const top = create('div', '', 'admin-bar-top');
+      top.append(create('span', r.label), create('strong', `${r.count}${r.suffix || ''}`));
+      const track = create('div', '', 'admin-bar-track');
+      const fill = create('div', '', 'admin-bar-fill');
+      fill.style.width = `${Math.round(((r.count || 0) / max) * 100)}%`;
+      fill.style.background = r.color || color;
+      track.append(fill);
+      item.append(top, track);
+      wrap.append(item);
+    }
+    return wrap;
+  };
+
+  if (adminTab === 'overview') {
+    const kpiGrid = create('div', '', 'admin-kpi-grid');
+    kpiGrid.append(
+      makeKpi('users', k.totalUsers || 0, 'Total Users', `+${k.newUsersToday || 0} today · +${k.newUsers7d || 0} 7d`),
+      makeKpi('zap', `${k.dau || 0} / ${k.wau || 0} / ${k.mau || 0}`, 'Active (DAU / WAU / MAU)', `${k.gmailConnectedUsers || 0} Gmail linked`),
+      makeKpi('crown', `$${(k.netPaidMrr || 0).toLocaleString()}`, 'Net Paid MRR', `ARR: $${(k.projectedArr || 0).toLocaleString()}/yr`, 'amber'),
+      makeKpi('trendingUp', `${k.paidSubscribers || 0} Paid`, 'Subscribers & Conversion', `${k.conversionRate || 0}% conv · ${k.compedOrTrialUsers || 0} VIP/Trial`),
+      makeKpi('search', k.searchesToday || 0, 'Searches Run Today', `${k.resultsToday || 0} leads scraped today`),
+      makeKpi('database', (k.totalLeads || 0).toLocaleString(), 'Total Saved Leads', `${k.leadsWithEmail || 0} with verified email`),
+      makeKpi('send', k.emailsToday || 0, 'Emails Sent Today', `${k.totalOutreachThreads || 0} all-time threads`),
+      makeKpi('shieldCheck', k.auditedLeads || 0, 'Website Audits Run', `${k.repliedLeads || 0} warm interested leads`)
+    );
+
+    const splitTop = create('div', '', 'admin-split-2');
+
+    const chartCard = create('article', '', 'surface card-pad');
+    const chartHead = create('div', '', 'heading');
+    chartHead.style.margin = '0 0 10px';
+    chartHead.append(create('h2', '14-Day Platform Activity & Revenue'));
+    const metricPills = create('div', '', 'actions');
+    for (const [mKey, mLbl] of [['searches', 'Searches'], ['results', 'Leads'], ['emails', 'Emails'], ['signups', 'Signups'], ['revenueUsd', 'Revenue $']]) {
+      const p = button(mLbl, () => { adminChartMetric = mKey; renderAdminPanel(false); }, adminChartMetric === mKey ? '' : 'btn-soft');
+      p.style.padding = '5px 10px';
+      p.style.fontSize = '12px';
+      metricPills.append(p);
+    }
+    chartHead.append(metricPills);
+    chartCard.append(chartHead, buildAdminTrendChartSvg(data.dailySeries || [], adminChartMetric, adminChartMetric));
+
+    const tierCard = create('article', '', 'surface card-pad');
+    tierCard.append(create('h2', 'Users by Subscription Plan'));
+    const td = data.tierDistribution || {};
+    tierCard.append(makeBarList([
+      { label: 'Basic (Free)', count: td.basic || 0, color: '#94a3b8' },
+      { label: 'Silver ($29/mo)', count: td.silver || 0, color: '#64748b' },
+      { label: 'Gold ($79/mo)', count: td.gold || 0, color: '#d97706' },
+      { label: 'Premium ($199/mo)', count: td.premium || 0, color: '#7c3aed' },
+      { label: 'Diamond ($499/mo)', count: td.diamond || 0, color: '#059669' }
+    ]));
+
+    splitTop.append(chartCard, tierCard);
+
+    const eventsCard = create('article', '', 'surface card-pad');
+    const evHead = create('div', '', 'heading');
+    evHead.style.margin = '0 0 10px';
+    evHead.append(create('h2', 'Live Platform Event Stream'), button('Manage Users →', () => { adminTab = 'users'; renderAdminPanel(false); }, 'link-btn'));
+    eventsCard.append(evHead);
+    const evList = create('div', '', 'admin-event-list');
+    if ((data.recentEvents || []).length) {
+      for (const ev of data.recentEvents.slice(0, 20)) {
+        const row = create('div', '', 'admin-event-item');
+        row.append(create('span', ev.summary), create('small', new Date(ev.time).toLocaleString()));
+        evList.append(row);
+      }
+    } else {
+      evList.append(create('p', 'Platform events (signups, searches, audits, emails, payments) will stream here in real time.', 'small'));
+    }
+    eventsCard.append(evList);
+
+    body.append(kpiGrid, splitTop, eventsCard);
+  } else if (adminTab === 'users') {
+    const filterBar = create('div', '', 'filters-bar');
+    const searchIn = create('input');
+    searchIn.placeholder = 'Search user by name, email, or ID…';
+    searchIn.value = adminUserQuery;
+    searchIn.style.maxWidth = '280px';
+    searchIn.oninput = e => { adminUserQuery = e.target.value; renderAdminPanel(false); };
+
+    const planSel = create('select', '', 'inline-select');
+    planSel.append(new Option('All Plans', ''));
+    for (const t of getDynamicTierList()) planSel.append(new Option(t.displayLabel, t.key));
+    planSel.value = adminPlanFilter;
+    planSel.onchange = e => { adminPlanFilter = e.target.value; renderAdminPanel(false); };
+
+    const billSel = create('select', '', 'inline-select');
+    billSel.append(new Option('All Billing', ''), new Option('Paid Subscribers', 'paid'), new Option('Timed Trials', 'trial'), new Option('Comped / VIP', 'comped'), new Option('Free Tier', 'free'));
+    billSel.value = adminBillingFilter;
+    billSel.onchange = e => { adminBillingFilter = e.target.value; renderAdminPanel(false); };
+
+    const statSel = create('select', '', 'inline-select');
+    statSel.append(new Option('All Statuses', ''), new Option('Active', 'active'), new Option('Suspended', 'suspended'), new Option('Near Quota (>=80%)', 'quota'), new Option('Gmail Connected', 'gmail'));
+    statSel.value = adminStatusFilter;
+    statSel.onchange = e => { adminStatusFilter = e.target.value; renderAdminPanel(false); };
+
+    filterBar.append(searchIn, planSel, billSel, statSel);
+
+    const q = adminUserQuery.trim().toLowerCase();
+    const filteredUsers = (data.users || []).filter(u => {
+      if (q && !`${u.name} ${u.email} ${u.id}`.toLowerCase().includes(q)) return false;
+      if (adminPlanFilter && u.tier !== adminPlanFilter) return false;
+      if (adminBillingFilter && u.billingType !== adminBillingFilter) return false;
+      if (adminStatusFilter === 'active' && u.status !== 'active') return false;
+      if (adminStatusFilter === 'suspended' && u.status !== 'suspended') return false;
+      if (adminStatusFilter === 'quota' && (u.maxQuotaPct || 0) < 80) return false;
+      if (adminStatusFilter === 'gmail' && !u.gmailConnected) return false;
+      return true;
+    });
+
+    const tableCard = create('div', '', 'surface results-panel');
+    const wrap = create('div', '', 'data-table-wrap');
+    const table = create('table', '', 'data-table');
+    const thead = create('thead');
+    thead.innerHTML = '<tr><th>User</th><th>Plan &amp; Billing</th><th>Today Quota Usage</th><th>Workspace Pipeline</th><th>Last Active</th><th>Actions</th></tr>';
+    const tbody = create('tbody');
+
+    for (const u of filteredUsers) {
+      const tr = create('tr', '', 'clickable-row');
+      tr.onclick = () => openAdminUserInspector(u);
+
+      const tdUser = create('td');
+      const uTitle = create('strong', u.name || u.email.split('@')[0]);
+      const uSub = create('small', u.email);
+      uSub.style.display = 'block';
+      const uBadges = create('div', '', 'actions');
+      if (u.isAdmin) uBadges.append(create('span', 'Admin', 'pill'));
+      if (u.status === 'suspended') uBadges.append(create('span', 'Suspended', 'pill suspended'));
+      if (u.gmailConnected) uBadges.append(create('span', 'Gmail Linked', 'pill neutral'));
+      tdUser.append(uTitle, uSub, uBadges);
+
+      const tdPlan = create('td');
+      const pRow = create('div', '', 'actions');
+      pRow.append(planBadgeEl(u.tier, 22), create('strong', u.tierLabel));
+      const bRow = create('div', '', 'actions');
+      const bCls = u.billingType === 'paid' ? 'pill paid' : (u.billingType === 'trial' ? 'pill trial' : 'pill neutral');
+      const bText = u.billingType === 'paid'
+        ? `Paid ($${u.monthlyUsd}/mo)`
+        : u.billingType === 'trial'
+          ? `Trial${u.trialEndsAt ? ' until ' + u.trialEndsAt.slice(0, 10) : ''}`
+          : u.billingType === 'comped' ? 'Comped VIP' : 'Free';
+      bRow.append(create('span', bText, bCls));
+      tdPlan.append(pRow, bRow);
+
+      const tdQuota = create('td');
+      const meters = create('div', '', 'admin-mini-meters');
+      const fmtLim = (used, lim) => `${used} / ${lim === null ? '∞' : lim}`;
+      for (const [lbl, used, lim] of [['Searches', u.searchesToday, u.dailySearchLimit], ['Leads', u.resultsToday, u.dailyResultLimit], ['Emails', u.emailsToday, u.dailyEmailLimit]]) {
+        const l = create('div', '', 'admin-mini-meter-line');
+        l.append(create('span', lbl), create('strong', fmtLim(used, lim)));
+        meters.append(l);
+      }
+      tdQuota.append(meters);
+
+      const tdPipe = create('td');
+      tdPipe.append(
+        create('div', `${u.leadsCount} leads (${u.leadsWithEmail} w/ email)`),
+        create('small', `${u.auditedCount} audits · ${u.outreachSentCount} sent · ${u.persona}`)
+      );
+
+      const tdActv = create('td', u.lastActiveAt ? new Date(u.lastActiveAt).toLocaleDateString() : '—');
+
+      const tdBtns = create('td');
+      const grp = create('div', '', 'actions');
+      grp.onclick = e => e.stopPropagation();
+      grp.append(
+        button('Manage', () => openAdminUserInspector(u), 'btn-soft'),
+        button('Reset Quota', async () => {
+          try {
+            await api('/api/admin/reset-quota', { userId: u.id });
+            report(`Reset quotas for ${u.email}.`);
+            renderAdminPanel(true);
+          } catch (err) { report(err.message, true); }
+        }, true)
+      );
+      tdBtns.append(grp);
+
+      tr.append(tdUser, tdPlan, tdQuota, tdPipe, tdActv, tdBtns);
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    wrap.append(table);
+    tableCard.append(wrap);
+    body.append(filterBar, tableCard);
+  } else if (adminTab === 'usage') {
+    const ch = data.channelBreakdown || {};
+    const grid2 = create('div', '', 'admin-grid-2');
+
+    const chCard = create('article', '', 'surface card-pad');
+    chCard.append(create('h2', 'Discovered Leads by Omnichannel Engine'));
+    chCard.append(makeBarList([
+      { label: 'Bing Maps, Google Maps & Local Web', count: ch.mapsLocal || 0, color: '#059669' },
+      { label: 'Shopify, Klaviyo/ESPs & Etsy/Faire', count: ch.shopifyEcom || 0, color: '#2563eb' },
+      { label: 'Link-in-Bio, Booking & Chamber Directories', count: ch.rentedDirectory || 0, color: '#d97706' },
+      { label: 'Newly Registered Domains (crt.sh) & Launches', count: ch.newDomainsLaunches || 0, color: '#7c3aed' },
+      { label: 'Hiring Job Boards, Reddit & Paid-Ad Funnels', count: ch.hiringRedditAds || 0, color: '#dc2626' }
+    ]));
+
+    const perCard = create('article', '', 'surface card-pad');
+    perCard.append(create('h2', 'Active User Personas'));
+    const pb = data.personaBreakdown || {};
+    perCard.append(makeBarList(
+      PERSONA_CATALOG.map(p => ({ label: p.title, count: pb[p.id] || 0, color: '#0f766e' }))
+    ));
+    grid2.append(chCard, perCard);
+
+    const searchGrid = create('div', '', 'admin-grid-2');
+    const indCard = create('article', '', 'surface card-pad');
+    indCard.append(create('h2', 'Top Searched Industries & Niches'));
+    indCard.append((data.topIndustries || []).length
+      ? makeBarList(data.topIndustries.map(x => ({ label: x.name, count: x.count, suffix: ' searches' })))
+      : create('p', 'Searches run from this point onward will populate top industries.', 'small'));
+
+    const cityCard = create('article', '', 'surface card-pad');
+    cityCard.append(create('h2', 'Top Searched Cities & Markets'));
+    cityCard.append((data.topCities || []).length
+      ? makeBarList(data.topCities.map(x => ({ label: x.name, count: x.count, suffix: ' searches' })), '#2563eb')
+      : create('p', 'Searches run from this point onward will populate top target cities.', 'small'));
+    searchGrid.append(indCard, cityCard);
+
+    const quotaCard = create('article', '', 'surface card-pad');
+    quotaCard.append(
+      create('h2', 'Power Users Near Daily Quota (>=80% — Prime Upsell Leads)'),
+      create('p', 'Users actively hitting their plan limits today.', 'small')
+    );
+    if ((data.quotaHitUsers || []).length) {
+      const qList = create('div', '', 'admin-event-list');
+      for (const qu of data.quotaHitUsers) {
+        const r = create('div', '', 'admin-event-item');
+        r.append(
+          create('span', `${qu.name || qu.email} (${qu.tierLabel}) — ${qu.maxQuotaPct}% of daily limit used`),
+          button('Upgrade / Manage', () => openAdminUserInspector(qu), 'btn-soft')
+        );
+        qList.append(r);
+      }
+      quotaCard.append(qList);
+    } else {
+      quotaCard.append(create('p', 'No users are currently above 80% of their daily quota.', 'small'));
+    }
+
+    body.append(grid2, searchGrid, quotaCard);
+  } else if (adminTab === 'monetization') {
+    const revKpis = create('div', '', 'admin-kpi-grid');
+    revKpis.append(
+      makeKpi('crown', `$${(k.netPaidMrr || 0).toLocaleString()}`, 'Net Paid MRR', `Gross Plan Value: $${(k.grossPlanValueMrr || 0).toLocaleString()}/mo`, 'amber'),
+      makeKpi('trendingUp', `$${(k.projectedArr || 0).toLocaleString()}`, 'Projected ARR', `${k.paidSubscribers || 0} active paying accounts`),
+      makeKpi('barChart', `$${k.arpu || 0}`, 'ARPU (Avg Rev / Paid User)', `${k.conversionRate || 0}% free-to-paid conversion`),
+      makeKpi('database', `$${(k.totalRevenueRecorded || 0).toLocaleString()}`, 'Recorded Ledger Revenue', `${(data.transactions || []).length} payment events`)
+    );
+
+    const checkoutCard = create('article', '', 'surface card-pad stack');
+    checkoutCard.append(
+      create('h2', 'Self-Serve Payment Checkout Links & Webhook (Paystack / Stripe / Flutterwave)'),
+      create('p', 'Paste your payment link for each tier. Clicking "Upgrade" anywhere in Job Hunta will open your live checkout with the user’s email pre-filled.', 'small')
+    );
+    const webhookUrl = `${location.origin}/api/webhooks/billing`;
+    const whRow = create('div', '', 'promo-redeem-bar');
+    whRow.append(
+      create('div', `Billing Webhook Endpoint (Stripe & Paystack auto-upgrade): ${webhookUrl}`),
+      btnWithIcon('copy', 'Copy Webhook URL', async () => {
+        try { await navigator.clipboard.writeText(webhookUrl); report('Copied Billing Webhook URL.'); } catch {}
+      }, 'btn-soft', 14)
+    );
+    const urlGrid = create('div', '', 'grid-2');
+    const urlInputs = {};
+    for (const [tKey, lbl] of [['silver', 'Silver ($29/mo) Checkout URL'], ['gold', 'Gold ($79/mo) Checkout URL'], ['premium', 'Premium ($199/mo) Checkout URL'], ['diamond', 'Diamond ($499/mo) Checkout URL']]) {
+      const f = field(lbl, `url_${tKey}`, data.checkoutUrls?.[tKey] || '', { placeholder: 'https://paystack.com/pay/... or https://buy.stripe.com/...' });
+      urlInputs[tKey] = f.lastChild;
+      urlGrid.append(f);
+    }
+    const saveUrlsBtn = btnWithIcon('check', 'Save Checkout Links', async () => {
+      try {
+        const res = await api('/api/admin/billing/config', {
+          checkoutUrls: {
+            silver: urlInputs.silver.value.trim(),
+            gold: urlInputs.gold.value.trim(),
+            premium: urlInputs.premium.value.trim(),
+            diamond: urlInputs.diamond.value.trim()
+          }
+        });
+        if (account.billing) account.billing.checkoutUrls = res.checkoutUrls;
+        report('Saved live checkout links!');
+        renderAdminPanel(true);
+      } catch (err) { report(err.message, true); }
+    });
+    checkoutCard.append(whRow, urlGrid, create('div', '', 'actions'));
+    checkoutCard.lastChild.append(saveUrlsBtn);
+
+    const midMonGrid = create('div', '', 'admin-grid-2');
+
+    // Promo Codes Manager
+    const promoCard = create('article', '', 'surface card-pad stack');
+    promoCard.append(create('h2', 'Promo & VIP Trial Codes'), create('p', 'Create redeemable codes users can enter on their Profile page.', 'small'));
+    const pForm = create('form', '', 'grid-2');
+    const pCode = field('Code', 'code', '', { placeholder: 'e.g. GOLD14' });
+    const pTierWrap = create('label', 'Target Plan');
+    const pTierSel = create('select');
+    for (const kKey of ['silver', 'gold', 'premium', 'diamond']) pTierSel.append(new Option(kKey.toUpperCase(), kKey));
+    pTierSel.value = 'gold';
+    pTierWrap.append(pTierSel);
+    const pDays = field('Trial Days (0 = Permanent)', 'days', 7, { type: 'number', min: 0, max: 365 });
+    const pMax = field('Max Redemptions', 'maxUses', 50, { type: 'number', min: 1, max: 10000 });
+    const addPromoBtn = btnWithIcon('plus', 'Create Promo Code', null, 'btn-soft');
+    addPromoBtn.type = 'submit';
+    pForm.append(pCode, pTierWrap, pDays, pMax, addPromoBtn);
+    pForm.onsubmit = async e => {
+      e.preventDefault();
+      try {
+        await api('/api/admin/billing/config', {
+          addPromo: {
+            code: pCode.lastChild.value.trim(),
+            tier: pTierSel.value,
+            durationDays: Number(pDays.lastChild.value) || 0,
+            maxUses: Number(pMax.lastChild.value) || 50
+          }
+        });
+        report('Created promo code!');
+        renderAdminPanel(true);
+      } catch (err) { report(err.message, true); }
+    };
+    const pList = create('div', '', 'admin-event-list');
+    for (const pr of data.promoCodes || []) {
+      const item = create('div', '', 'admin-event-item');
+      item.append(
+        create('span', `${pr.code} → ${pr.tier.toUpperCase()} (${pr.durationDays ? pr.durationDays + 'd trial' : 'Permanent'}) · ${pr.usesCount || 0}/${pr.maxUses} used`),
+        button('Delete', async () => {
+          await api('/api/admin/billing/config', { deletePromoCode: pr.code });
+          renderAdminPanel(true);
+        }, 'danger')
+      );
+      pList.append(item);
+    }
+    promoCard.append(pForm, pList);
+
+    // Manual Payment / Invoice Recorder
+    const txFormCard = create('article', '', 'surface card-pad stack');
+    txFormCard.append(create('h2', 'Record Manual Payment / Refund'), create('p', 'Log bank transfer, Paystack, or Stripe payments and auto-upgrade the user.', 'small'));
+    const txForm = create('form', '', 'grid-2');
+    const txEmail = field('Customer Email', 'email', '', { placeholder: 'client@company.com' });
+    const txTierWrap = create('label', 'Plan');
+    const txTierSel = create('select');
+    for (const [kKey, usd] of [['silver', 29], ['gold', 79], ['premium', 199], ['diamond', 499]]) txTierSel.append(new Option(`${kKey.toUpperCase()} ($${usd})`, kKey));
+    txTierSel.value = 'gold';
+    txTierWrap.append(txTierSel);
+    const txAmt = field('Amount USD ($)', 'amountUsd', 79, { type: 'number', min: 0 });
+    txTierSel.onchange = () => {
+      const mapUsd = { silver: 29, gold: 79, premium: 199, diamond: 499 };
+      txAmt.lastChild.value = mapUsd[txTierSel.value] || 79;
+    };
+    const txKindWrap = create('label', 'Transaction Type');
+    const txKindSel = create('select');
+    txKindSel.append(new Option('Payment (Auto-Upgrade)', 'payment'), new Option('Refund', 'refund'));
+    txKindWrap.append(txKindSel);
+    const recBtn = btnWithIcon('check', 'Record & Apply', null);
+    recBtn.type = 'submit';
+    txForm.append(txEmail, txTierWrap, txAmt, txKindWrap, recBtn);
+    txForm.onsubmit = async e => {
+      e.preventDefault();
+      try {
+        await api('/api/admin/billing/transaction', {
+          email: txEmail.lastChild.value.trim(),
+          tier: txTierSel.value,
+          amountUsd: Number(txAmt.lastChild.value) || 0,
+          kind: txKindSel.value,
+          provider: 'Admin Manual'
+        });
+        report('Recorded transaction & updated subscriber tier!');
+        renderAdminPanel(true);
+      } catch (err) { report(err.message, true); }
+    };
+    const txList = create('div', '', 'admin-event-list');
+    for (const tx of (data.transactions || []).slice(0, 12)) {
+      const row = create('div', '', 'admin-event-item');
+      row.append(
+        create('span', `${tx.kind === 'refund' ? 'REFUND' : 'PAID'} $${tx.amountUsd} · ${tx.email} (${tx.tier.toUpperCase()} · ${tx.provider})`),
+        create('small', new Date(tx.time).toLocaleDateString())
+      );
+      txList.append(row);
+    }
+    txFormCard.append(txForm, txList);
+
+    midMonGrid.append(promoCard, txFormCard);
+
+    // Hot Upgrade Intent Queue
+    const intentCard = create('article', '', 'surface card-pad stack');
+    intentCard.append(create('h2', 'Hot Upgrade Intent Queue (Paywall Clicks)'), create('p', 'Users who clicked locked features or upgrade modals recently.', 'small'));
+    const intList = create('div', '', 'admin-event-list');
+    if ((data.upgradeIntents || []).length) {
+      for (const it of data.upgradeIntents) {
+        const r = create('div', '', 'admin-event-item');
+        r.append(
+          create('span', `${it.name || it.email} (${it.currentTier.toUpperCase()} → ${it.targetTier.toUpperCase()}) clicked "${it.featureTitle}"`),
+          create('small', new Date(it.time).toLocaleString())
+        );
+        intList.append(r);
+      }
+    } else {
+      intList.append(create('p', 'Upgrade modal clicks from users will appear here automatically.', 'small'));
+    }
+    intentCard.append(intList);
+
+    // Live Tier Pricing & Daily Allowance Editor
+    const priceEditorCard = create('article', '', 'surface card-pad stack');
+    priceEditorCard.append(create('h2', 'Live Tier Pricing & Daily Quota Configurator'), create('p', 'Adjust monthly USD prices and daily allowances across plans without redeploying code.', 'small'));
+    const tierEditWrap = create('div', '', 'data-table-wrap');
+    const tTable = create('table', '', 'data-table');
+    tTable.innerHTML = '<thead><tr><th>Plan</th><th>Monthly USD ($)</th><th>Searches / day</th><th>Leads / day</th><th>Emails / day</th><th>Max Pages</th></tr></thead>';
+    const tBody = create('tbody');
+    const ovInputs = {};
+    for (const t of data.tierCatalog || []) {
+      const tr = create('tr');
+      const mkIn = (val, placeholder = 'Unlimited') => {
+        const inp = create('input');
+        inp.type = 'number';
+        inp.value = val === null || val === undefined ? '' : val;
+        inp.placeholder = placeholder;
+        inp.style.width = '95px';
+        return inp;
+      };
+      ovInputs[t.key] = {
+        monthlyUsd: mkIn(t.monthlyUsd ?? 0, '0'),
+        dailySearchLimit: mkIn(t.dailySearchLimit),
+        dailyResultLimit: mkIn(t.dailyResultLimit),
+        dailyEmailLimit: mkIn(t.dailyEmailLimit),
+        maxSearchPages: mkIn(t.maxSearchPages, '8')
+      };
+      const td0 = create('td'); td0.append(create('strong', t.displayLabel));
+      const td1 = create('td'); td1.append(ovInputs[t.key].monthlyUsd);
+      const td2 = create('td'); td2.append(ovInputs[t.key].dailySearchLimit);
+      const td3 = create('td'); td3.append(ovInputs[t.key].dailyResultLimit);
+      const td4 = create('td'); td4.append(ovInputs[t.key].dailyEmailLimit);
+      const td5 = create('td'); td5.append(ovInputs[t.key].maxSearchPages);
+      tr.append(td0, td1, td2, td3, td4, td5);
+      tBody.append(tr);
+    }
+    tTable.append(tBody);
+    tierEditWrap.append(tTable);
+    const saveTiersBtn = btnWithIcon('check', 'Save Live Tier Limits & Pricing', async () => {
+      const tierOverrides = {};
+      for (const [key, fieldsObj] of Object.entries(ovInputs)) {
+        const usd = Number(fieldsObj.monthlyUsd.value) || 0;
+        tierOverrides[key] = {
+          monthlyUsd: usd,
+          price: key === 'basic' && usd === 0 ? 'Free' : `$${usd}/mo`,
+          dailySearchLimit: fieldsObj.dailySearchLimit.value === '' ? null : Number(fieldsObj.dailySearchLimit.value),
+          dailyResultLimit: fieldsObj.dailyResultLimit.value === '' ? null : Number(fieldsObj.dailyResultLimit.value),
+          dailyEmailLimit: fieldsObj.dailyEmailLimit.value === '' ? null : Number(fieldsObj.dailyEmailLimit.value),
+          maxSearchPages: Number(fieldsObj.maxSearchPages.value) || 8
+        };
+      }
+      try {
+        const res = await api('/api/admin/billing/config', { tierOverrides });
+        if (res.tierCatalog) account.tiers = res.tierCatalog;
+        report('Updated live tier pricing and daily quotas across Job Hunta!');
+        renderAdminPanel(true);
+      } catch (err) { report(err.message, true); }
+    });
+    const saveTiersRow = create('div', '', 'actions');
+    saveTiersRow.append(saveTiersBtn);
+    priceEditorCard.append(tierEditWrap, saveTiersRow);
+
+    body.append(revKpis, checkoutCard, midMonGrid, intentCard, priceEditorCard);
+  } else if (adminTab === 'system') {
+    const h = data.systemHealth || {};
+    const sysKpis = create('div', '', 'admin-kpi-grid');
+    sysKpis.append(
+      makeKpi('database', h.supabaseConfigured ? (h.supabaseConnected ? `${h.supabaseLatencyMs}ms` : 'Offline') : 'Local JSON', 'Supabase Postgres', `${h.dbCounts?.users || 0} users · ${h.dbCounts?.leads || 0} leads`),
+      makeKpi('mail', h.gmailOAuthConfigured ? 'Ready' : 'Missing', 'Google Gmail OAuth', `${k.gmailConnectedUsers || 0} connected mailboxes`),
+      makeKpi('sparkles', h.geminiConfigured ? 'Active' : 'Smart Fallback', 'Gemini 2.5 Flash AI', h.serperConfigured || h.tavilyConfigured ? 'Serper/Tavily Enabled' : 'Built-in Multi-Engine'),
+      makeKpi('zap', `${h.memoryRssMb || 0} MB`, 'Server Memory (RSS)', `Uptime: ${Math.floor((h.uptimeSeconds || 0) / 60)}m · Heap ${h.heapUsedMb || 0} MB`)
+    );
+
+    const sysGrid = create('div', '', 'admin-grid-2');
+
+    // Global In-App Announcement Publisher
+    const annCard = create('article', '', 'surface card-pad stack');
+    annCard.append(create('h2', 'Global User Announcement Broadcast'), create('p', 'Push a promo or announcement directly to users’ notification bells.', 'small'));
+    const annForm = create('form', '', 'stack');
+    const annTitle = field('Announcement Title', 'title', '', { placeholder: 'e.g. Weekend Promo: Use LAUNCH7 for 7 Days Free Gold!' });
+    const annMsg = field('Message', 'message', '', { placeholder: 'Short message shown inside the Notification Bell…' });
+    const annTargetWrap = create('label', 'Target Audience');
+    const annTarget = create('select');
+    annTarget.append(new Option('All Users', 'all'), new Option('Basic (Free) Users Only', 'basic'), new Option('Silver Users Only', 'silver'), new Option('Gold Users Only', 'gold'));
+    annTargetWrap.append(annTarget);
+    const pubBtn = btnWithIcon('megaphone', 'Publish Broadcast', null);
+    pubBtn.type = 'submit';
+    annForm.append(annTitle, annMsg, annTargetWrap, pubBtn);
+    annForm.onsubmit = async e => {
+      e.preventDefault();
+      try {
+        await api('/api/admin/broadcast', {
+          addAnnouncement: {
+            title: annTitle.lastChild.value.trim(),
+            message: annMsg.lastChild.value.trim(),
+            targetTier: annTarget.value,
+            ctaHash: '#profile'
+          }
+        });
+        report('Published announcement to users!');
+        renderAdminPanel(true);
+      } catch (err) { report(err.message, true); }
+    };
+    const annList = create('div', '', 'admin-event-list');
+    for (const a of data.announcements || []) {
+      const r = create('div', '', 'admin-event-item');
+      r.append(
+        create('span', `[${a.targetTier.toUpperCase()}] ${a.title} — ${a.message}`),
+        button('Remove', async () => {
+          await api('/api/admin/broadcast', { deleteAnnouncementId: a.id });
+          renderAdminPanel(true);
+        }, 'danger')
+      );
+      annList.append(r);
+    }
+    annCard.append(annForm, annList);
+
+    // Co-Admins Manager
+    const coCard = create('article', '', 'surface card-pad stack');
+    coCard.append(create('h2', 'Admin Access & Co-Admins'), create('p', 'Primary Super Admin: admin@jobhunta.com. Add or revoke additional admin emails below.', 'small'));
+    const coField = field('Co-Admin Emails (comma-separated)', 'coAdmins', (data.coAdmins || []).join(', '), { placeholder: 'teammate@jobhunta.com' });
+    const saveCoBtn = btnWithIcon('shieldCheck', 'Update Co-Admins', async () => {
+      const list = coField.lastChild.value.split(',').map(s => s.trim()).filter(Boolean);
+      try {
+        await api('/api/admin/broadcast', { coAdmins: list });
+        report('Updated Co-Admin access list.');
+        renderAdminPanel(true);
+      } catch (err) { report(err.message, true); }
+    }, 'btn-soft');
+    coCard.append(coField, create('div', '', 'actions'));
+    coCard.lastChild.append(saveCoBtn);
+
+    sysGrid.append(annCard, coCard);
+
+    // Audit Log
+    const logCard = create('article', '', 'surface card-pad stack');
+    logCard.append(create('h2', 'Immutable Admin Security Audit Log'));
+    const logList = create('div', '', 'admin-event-list');
+    if ((data.auditLog || []).length) {
+      for (const entry of data.auditLog) {
+        const r = create('div', '', 'admin-event-item');
+        r.append(
+          create('span', `[${entry.action}] ${entry.actorEmail}${entry.targetEmail ? ' → ' + entry.targetEmail : ''}: ${entry.details}`),
+          create('small', new Date(entry.time).toLocaleString())
+        );
+        logList.append(r);
+      }
+    } else {
+      logList.append(create('p', 'All administrative changes (plan edits, quota resets, payments, config updates) are logged here.', 'small'));
+    }
+    logCard.append(logList);
+
+    body.append(sysKpis, sysGrid, logCard);
+  }
+
+  container.replaceChildren(hero, tabsBar, body);
+}
+
+function navigate() {
+  setMobileNav(false);
+  const validPages = new Set(['dashboard', 'discover', 'leads', 'business', 'research', 'agents', 'inbox', 'broadcast', 'profile', 'settings', 'admin']);
+  const requested = location.hash.slice(1);
+  let page = validPages.has(requested) ? requested : 'dashboard';
+  if (page === 'admin' && !currentUser?.isAdmin) page = 'dashboard';
+  for (const section of document.querySelectorAll('.page')) section.hidden = section.id !== page;
+  for (const link of document.querySelectorAll('aside nav a, .mobile-bottom-nav a')) {
+    if (link.hash === '#' + page) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  if (page === 'dashboard') renderDashboard();
+  if (page === 'discover' && results.length) { renderResults(); updateScrapeBanner(); }
+  if (page === 'business') renderBusinessPage();
+  if (page === 'research') renderResearchQueue();
+  else clearInterval(researchPollTimer);
+  if (page === 'agents') renderAgentStudio();
+  else clearInterval(agentPollTimer);
+  if (page === 'inbox') refresh();
+  if (page === 'broadcast') renderBroadcast();
+  if (page === 'profile') renderProfile();
+  if (page === 'settings') renderSettings();
+  if (page === 'admin') renderAdminPanel(true);
+}
+
+$('#menu-toggle').onclick = () => setMobileNav(!document.body.classList.contains('nav-open'));
+$('#sidebar-close').onclick = () => setMobileNav(false);
+$('#sidebar-backdrop').onclick = () => setMobileNav(false);
+for (const navLink of document.querySelectorAll('aside a')) navLink.addEventListener('click', () => setMobileNav(false));
+window.addEventListener('keydown', event => { if (event.key === 'Escape' && document.body.classList.contains('nav-open')) setMobileNav(false); });
+
+$('#add').onclick = () => editLead();
+$('#import').onclick = importLeads;
+$('#export').onclick = exportLeads;
+$('#enrich-all').onclick = enrichMissingEmails;
+$('#close').onclick = () => dialog.close();
+$('#filter-query').oninput = () => { leadsPage = 1; renderLeads(); };
+$('#filter-status').onchange = () => { leadsPage = 1; renderLeads(); };
+if ($('#filter-opportunity')) {
+  $('#filter-opportunity').onchange = e => {
+    if (e.target.value && !requireTier(2, 'Bad Ranking & Website Performance Filters', 'Filter saved leads by Rank #11+, Rank #21+, low website audit score (<75/100), missing website, or no social presence on Silver (Starter) and above.')) {
+      e.target.value = '';
+      return;
+    }
+    leadsPage = 1;
+    renderLeads();
+  };
+}
+$('#filter-platform').onchange = () => { leadsPage = 1; renderLeads(); };
+$('#filter-sort').onchange = e => {
+  if ((e.target.value === 'worst-rank' || e.target.value === 'worst-audit') &&
+      !requireTier(2, 'Worst-First Ranking & Performance Sorting', 'Sort your pipeline to surface the lowest-ranked and worst-performing websites first on Silver (Starter) and above.')) {
+    e.target.value = 'recent';
+    return;
+  }
+  leadsPage = 1;
+  renderLeads();
+};
+if ($('#rank-mode')) {
+  $('#rank-mode').onchange = () => scheduleDiscoveryPersist(true);
+}
+window.addEventListener('hashchange', navigate);
+$('#results').replaceChildren(empty('search', 'Start a search', 'Choose or enter an industry and enter the city you want to explore.'));
+
+/* ---------------- AUTH SCREEN ---------------- */
+let authMode = 'login';
+function setAuthMode(mode) {
+  authMode = mode;
+  const isSignup = mode === 'signup';
+  $('#tab-login').classList.toggle('active', !isSignup);
+  $('#tab-login').setAttribute('aria-selected', String(!isSignup));
+  $('#tab-signup').classList.toggle('active', isSignup);
+  $('#tab-signup').setAttribute('aria-selected', String(isSignup));
+  $('#auth-name-wrap').hidden = !isSignup;
+  $('#auth-name').required = isSignup;
+  const remRow = $('#auth-remember-row');
+  if (remRow) remRow.hidden = isSignup;
+  $('#auth-password').autocomplete = isSignup ? 'new-password' : 'current-password';
+  $('#auth-submit').textContent = isSignup ? 'Create Account' : 'Sign In';
+  $('#auth-switch-text').textContent = isSignup ? 'Already have an account?' : "Don't have an account?";
+  $('#auth-switch-btn').textContent = isSignup ? 'Sign In' : 'Create Account';
+  $('#auth-error').hidden = true;
+}
+
+$('#toggle-password').onclick = () => {
+  const input = $('#auth-password');
+  const showPwd = input.type === 'password';
+  input.type = showPwd ? 'text' : 'password';
+  const btn = $('#toggle-password');
+  btn.setAttribute('aria-label', showPwd ? 'Hide password' : 'Show password');
+  btn.replaceChildren(iconEl(showPwd ? 'eyeOff' : 'eye', 17));
+};
+$('#tab-login').onclick = () => setAuthMode('login');
+$('#tab-signup').onclick = () => setAuthMode('signup');
+$('#auth-switch-btn').onclick = () => setAuthMode(authMode === 'login' ? 'signup' : 'login');
+
+function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMailbox = null, { isHydration = false } = {}) {
+  if (!isHydration && String(user?.email || '').toLowerCase() === 'admin@jobhunta.com' && new URLSearchParams(location.search).get('view') !== 'app') {
+    location.replace('/admin');
+    return;
+  }
+  currentUser = user;
+  account.user = user;
+  if (serverMailbox !== undefined) account.mailbox = serverMailbox;
+  document.body.classList.remove('auth-checking', 'auth-locked');
+  try {
+    localStorage.setItem('jobhunta.activeUser', JSON.stringify({
+      id: user.id, name: user.name, email: user.email, tier: user.tier, isAdmin: Boolean(user.isAdmin), usage: user.usage, createdAt: user.createdAt || null
+    }));
+  } catch {}
+
+  const adminNav = $('#nav-admin-link');
+  if (adminNav) adminNav.hidden = !user.isAdmin;
+
+  const sidebarUser = $('#sidebar-user');
+  if (sidebarUser) sidebarUser.replaceChildren(create('i'), document.createTextNode(' ' + (user.name || user.email)));
+
+  const { cachedLeads, cachedSettings } = loadLocalUserCache(user.id);
+  notificationEvents = loadUserNotifications(user.id);
+  leads = Array.isArray(serverLeads) && serverLeads.length ? serverLeads : (Array.isArray(cachedLeads) ? cachedLeads : []);
+  if (Array.isArray(cachedLeads) && cachedLeads.length && Array.isArray(serverLeads) && serverLeads.length) {
+    for (const localLead of cachedLeads) if (!duplicate(localLead)) leads.push(localLead);
+  }
+  settings = {
+    senderName: user.name || '', senderService: '', autoEnrichDiscovery: false, defaultFollowUpDays: 4,
+    researchConfig: { ...defaultResearchConfig }, researchBatches: [], templates: defaultTemplates,
+    agentConfig: { ...defaultAgentConfig },
+    ...cachedSettings, ...(serverSettings && typeof serverSettings === 'object' ? serverSettings : {})
+  };
+  settings.researchConfig = {
+    ...defaultResearchConfig,
+    ...(cachedSettings?.researchConfig || {}),
+    ...(serverSettings?.researchConfig || {})
+  };
+  settings.agentConfig = { ...defaultAgentConfig, ...(cachedSettings?.agentConfig || {}), ...(serverSettings?.agentConfig || {}) };
+  if (getUserTierLevel() < 3) settings.autoEnrichDiscovery = false;
+  initDiscoverControls();
+  if (!Array.isArray(settings.templates) || !settings.templates.length) settings.templates = defaultTemplates;
+
+  if (!isHydration) {
+    leadsPage = 1; activeBusinessId = null; selectedInboxKey = null; messages.clear();
+    inboxCopilotResults.clear();
+    inboxCopilotDrafts.clear();
+    if (!streamActive) restoreDiscoverySession(user.id);
+    persist();
+  } else {
+    if (!streamActive) restoreDiscoverySession(user.id);
+    updateHeaderBadges();
+    renderDashboard();
+    renderLeads();
+    renderInbox();
+    renderBroadcast();
+    renderProfile();
+    renderSettings();
+  }
+  if (!isHydration && Array.isArray(account?.announcements)) {
+    for (const ann of account.announcements) {
+      if (ann?.id && !notificationEvents.some(n => n.id === `ann-${ann.id}`)) {
+        notificationEvents.unshift({
+          id: `ann-${ann.id}`,
+          icon: 'megaphone',
+          tone: 'amber',
+          title: ann.title,
+          sub: ann.message,
+          targetHash: ann.ctaHash || '#profile',
+          unread: true,
+          time: Date.parse(ann.createdAt) || Date.now()
+        });
+      }
+    }
+    saveUserNotifications();
+    updateHeaderBadges();
+  }
+  renderAccount();
+  navigate();
+  if (!isHydration) refresh();
+}
+
+function showAuthScreen() {
+  currentUser = null; adminOverviewData = null; leads = []; results = []; resultsPage = 1; activeBusinessId = null; selectedInboxKey = null; messages.clear();
+  inboxCopilotResults.clear();
+  inboxCopilotDrafts.clear();
+  if ($('#nav-admin-link')) $('#nav-admin-link').hidden = true;
+  renderEmptyDiscoverState();
+  try { localStorage.removeItem('jobhunta.activeUser'); } catch {}
+  setAuthMode('login');
+  document.body.classList.remove('auth-checking');
+  document.body.classList.add('auth-locked');
+  setMobileNav(false);
+}
+
+$('#auth-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = $('#auth-submit');
+  const errEl = $('#auth-error');
+  errEl.hidden = true; submit.disabled = true;
+  submit.textContent = authMode === 'signup' ? 'Creating Account…' : 'Signing In…';
+  try {
+    const payload = Object.fromEntries(new FormData(form));
+    const data = await api(authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login', payload);
+    form.reset();
+    if (String(data.user?.email || '').toLowerCase() === 'admin@jobhunta.com') {
+      location.assign('/admin');
+      return;
+    }
+    applyUserSession(data.user, data.leads, data.settings, data.mailbox);
+  } catch (error) {
+    errEl.textContent = error.message; errEl.hidden = false;
+  } finally {
+    submit.disabled = false; setAuthMode(authMode);
+  }
+};
+
+$('#logout-btn').onclick = async () => {
+  try { await api('/api/auth/logout', {}); } catch {}
+  showAuthScreen();
+};
+
+const oauthResult = new URLSearchParams(location.search).get('gmail');
+if (oauthResult) {
+  report(oauthResult === 'permissions' ? 'Allow both Gmail permissions and try again.' : 'Gmail could not be connected. Check your Google OAuth settings and try again.', true);
+  history.replaceState(null, '', location.pathname + location.hash);
+}
+
+// Instant optimistic hydration on refresh so logged-in users never see a login flash or blank delay
+try {
+  const cachedUserRaw = localStorage.getItem('jobhunta.activeUser');
+  if (cachedUserRaw && !document.body.classList.contains('auth-locked')) {
+    const cachedUser = JSON.parse(cachedUserRaw);
+    if (cachedUser?.id && cachedUser?.email) {
+      applyUserSession(cachedUser, [], {}, undefined, { isHydration: true });
+    }
+  }
+} catch {}
+
+try {
+  account = await api('/api/status');
+  const datalist = $('#industries');
+  datalist.replaceChildren(...account.industries.map(industry => new Option(industry, industry)));
+  if (account.user) applyUserSession(account.user, account.leads, account.settings, account.mailbox);
+  else showAuthScreen();
+  setInterval(() => { if (currentUser && !document.hidden) refresh(); }, 30000);
+} catch (error) {
+  if (!currentUser) showAuthScreen();
+  report(error.message, true);
+}
